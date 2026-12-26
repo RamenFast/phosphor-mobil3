@@ -5,12 +5,15 @@ Phosphor for Android — a CRT oscilloscope in your pocket. The desktop
 modes, real polyphase reconstruction), reimagined as a mobile instrument. Built and
 tuned on a Samsung Galaxy S25; runs on arm64 / Android 15+.
 
+This is the version you can install today, 1.0.7. A redesigned 2.0 is being built in
+[phosphor-mobil3-dev](https://github.com/RamenFast/phosphor-mobil3-dev).
+
 <p align="center">
   <img src="docs/screenshots/kaleido-live.png" width="45%" alt="KALEIDO geometry FX on a live capture">
   <img src="docs/screenshots/kaleido-dense.png" width="45%" alt="dense kaleido mandala, live music">
 </p>
 <p align="center">
-  <img src="docs/screenshots/source-picker.png" width="45%" alt="SOURCE: files, app capture with honest consent, mic, remote machines">
+  <img src="docs/screenshots/source-picker.png" width="45%" alt="SOURCE: files, folders, what other apps are playing, and the microphone">
   <img src="docs/screenshots/settings-sheet.png" width="45%" alt="SETTINGS: focus/gain/beam/glow with randomizer dice, fills tinted by the live beam">
 </p>
 <p align="center">
@@ -61,7 +64,7 @@ Requires a sibling checkout of [phosphor](https://github.com/RamenFast/phosphor)
 engine crates are path deps — source of truth stays there) and the Android toolchain:
 
 ```
-git clone https://github.com/RamenFast/phosphor.git
+git clone --branch v4.7.2 https://github.com/RamenFast/phosphor.git   # the engine this lock file pins
 git clone https://github.com/RamenFast/phosphor-mobil3.git
 cd phosphor-mobil3
 scripts/bootstrap-android.sh     # one-shot, idempotent; installs in-repo to .toolchain/ (no sudo)
