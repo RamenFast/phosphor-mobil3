@@ -1,8 +1,8 @@
 //! All JNI entry points. Nothing here contains logic — it converts, delegates, and logs.
 
+use jni::JNIEnv;
 use jni::objects::JClass;
 use jni::sys::jstring;
-use jni::JNIEnv;
 use std::sync::Once;
 
 static INIT: Once = Once::new();
@@ -24,7 +24,7 @@ fn ensure_init() {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_surfaceCreated(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     surface: jni::objects::JObject,
     width: jni::sys::jint,
@@ -95,6 +95,23 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setRenderPaused(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckValidate(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: jni::objects::JString,
+) -> jni::sys::jboolean {
+    ensure_init();
+    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
+    match crate::deck::validate(&path) {
+        Ok(()) => 1,
+        Err(error) => {
+            log::warn!("deckValidate({path}): {error}");
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckOpen(
     mut env: JNIEnv,
     _class: JClass,
@@ -102,12 +119,40 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckOpen(
 ) -> jni::sys::jboolean {
     ensure_init();
     let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
-    match crate::deck::open(&path) {
+    match crate::deck::prepare(&path) {
         Ok(()) => 1,
         Err(e) => {
             log::error!("deckOpen({path}): {e}");
             0
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckPublish(
+    _env: JNIEnv,
+    _class: JClass,
+    paused: jni::sys::jboolean,
+) {
+    crate::deck::publish(paused != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckOpenIdentity(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jlong {
+    crate::deck::open_identity() as jni::sys::jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_confirmLocalItem(
+    _env: JNIEnv,
+    _class: JClass,
+    open_id: jni::sys::jlong,
+) {
+    if open_id > 0 {
+        let _ = crate::render::sender().send(crate::render::Cmd::NewLocalItem(open_id as u64));
     }
 }
 
@@ -142,7 +187,7 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckSeekMs(
     _class: JClass,
     ms: jni::sys::jlong,
 ) -> jni::sys::jboolean {
-    match crate::deck::seek_ms(ms.max(0) as u64) {
+    match crate::deck::prepare_seek_ms(ms.max(0) as u64) {
         Ok(()) => 1,
         Err(e) => {
             log::error!("deckSeekMs: {e}");
@@ -157,6 +202,17 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckClose(
     _class: JClass,
 ) {
     crate::deck::close();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_deckPollEvent(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    crate::deck::poll_event_json()
+        .and_then(|json| env.new_string(json).ok())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -212,56 +268,21 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setBeamColor(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_fadeBeamColor(
+    _env: JNIEnv,
+    _class: JClass,
+    index: jni::sys::jint,
+) {
+    let _ = crate::render::sender().send(crate::render::Cmd::FadeBeamColor(index.max(0) as u8));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setTargetFps(
     _env: JNIEnv,
     _class: JClass,
     fps: jni::sys::jint,
 ) {
     let _ = crate::render::sender().send(crate::render::Cmd::SetTargetFps(fps));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteConnect(
-    mut env: JNIEnv,
-    _class: JClass,
-    host: jni::objects::JString,
-    port: jni::sys::jint,
-    audio: jni::sys::jboolean,
-    geometry: jni::sys::jboolean,
-) -> jni::sys::jboolean {
-    ensure_init();
-    let host: String = env.get_string(&host).map(|s| s.into()).unwrap_or_default();
-    crate::remote::connect(&host, port.max(0) as u16, audio != 0, geometry != 0)
-        as jni::sys::jboolean
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteTransport(
-    mut env: JNIEnv,
-    _class: JClass,
-    cmd: jni::objects::JString,
-) {
-    let cmd: String = env.get_string(&cmd).map(|s| s.into()).unwrap_or_default();
-    crate::remote::transport(&cmd);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteMetadata(
-    env: JNIEnv,
-    _class: JClass,
-) -> jstring {
-    match env.new_string(crate::remote::metadata_json()) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteDisconnect(
-    _env: JNIEnv,
-    _class: JClass,
-) {
-    crate::remote::disconnect();
 }
 
 #[unsafe(no_mangle)]
@@ -295,6 +316,47 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setRingActive(
 ) {
     ensure_init();
     crate::deck::set_ring_active(active != 0);
+}
+
+#[cfg(debug_assertions)]
+#[path = "../../root-helper/native/src/signal.rs"]
+mod root_signal;
+
+/// Debug-only, read-only fixed 0.5s aggregate. Caller proves fresh generation and ingress first.
+#[cfg(debug_assertions)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_RootCaptureChecks_nativeSnapshot(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let ring = crate::deck::scope_ring().lock().unwrap();
+    let rate = ring.sample_rate();
+    let history = ring.copy_history(0.5);
+    let summary = root_signal::summarize(&history);
+    let json = serde_json::json!({"sample_rate":rate, "frames":summary.frames, "rms":summary.rms,
+        "frequency_hz":summary.frequency, "duplicated_mono":summary.duplicated});
+    env.new_string(json.to_string())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Debug-only click tap for the capture latency check.
+#[cfg(debug_assertions)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_CaptureLatencyCheck_nativeClickArm(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    crate::click_tap::arm();
+}
+
+#[cfg(debug_assertions)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_CaptureLatencyCheck_nativeClickElapsed(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jlong {
+    crate::click_tap::elapsed()
 }
 
 #[unsafe(no_mangle)]
@@ -358,25 +420,6 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setGlow(
     persistence: jni::sys::jfloat,
 ) {
     let _ = crate::render::sender().send(crate::render::Cmd::SetGlow(persistence));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_orbitBy(
-    _env: JNIEnv,
-    _class: JClass,
-    dyaw: jni::sys::jfloat,
-    dpitch: jni::sys::jfloat,
-) {
-    let _ = crate::render::sender().send(crate::render::Cmd::OrbitBy(dyaw, dpitch));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_dollyBy(
-    _env: JNIEnv,
-    _class: JClass,
-    delta: jni::sys::jfloat,
-) {
-    let _ = crate::render::sender().send(crate::render::Cmd::DollyBy(delta));
 }
 
 #[unsafe(no_mangle)]
@@ -490,35 +533,9 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setViewRotation(
     _class: JClass,
     quadrant: jni::sys::jint,
 ) {
-    let _ = crate::render::sender()
-        .send(crate::render::Cmd::SetViewRotation((quadrant.rem_euclid(4)) as u8));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setGeomFx(
-    _env: JNIEnv,
-    _class: JClass,
-    kind: jni::sys::jint,
-) {
-    let _ = crate::render::sender().send(crate::render::Cmd::SetGeomFx(kind.clamp(0, 4) as u8));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setGeomAmount(
-    _env: JNIEnv,
-    _class: JClass,
-    amount: jni::sys::jfloat,
-) {
-    let _ = crate::render::sender().send(crate::render::Cmd::SetGeomAmount(amount));
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setBloomPull(
-    _env: JNIEnv,
-    _class: JClass,
-    pull: jni::sys::jfloat,
-) {
-    let _ = crate::render::sender().send(crate::render::Cmd::SetBloomPull(pull));
+    let _ = crate::render::sender().send(crate::render::Cmd::SetViewRotation(
+        (quadrant.rem_euclid(4)) as u8,
+    ));
 }
 
 #[unsafe(no_mangle)]
@@ -530,198 +547,55 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setGrid(
     let _ = crate::render::sender().send(crate::render::Cmd::SetGrid(on != 0));
 }
 
-// ── Bridge v2 surface ────────────────────────────────────────────────────────
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_setHdr(
+    _env: JNIEnv,
+    _class: JClass,
+    on: jni::sys::jboolean,
+    boost: jni::sys::jfloat,
+) {
+    let _ = crate::render::sender().send(crate::render::Cmd::SetHdr { on: on != 0, boost });
+}
 
-fn jstr(env: &JNIEnv, s: String) -> jstring {
-    env.new_string(s)
-        .map(|x| x.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+/// One of `crate::hdr::STATE_*`: unknown, not offered, offered, active.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_hdrState(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jint {
+    crate::render::HDR_STATE.load(std::sync::atomic::Ordering::Relaxed) as jni::sys::jint
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteStatus(
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_levelSinceLastRead(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jfloat {
+    crate::render::DIAL_LEVEL.take()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_barLevelSinceLastRead(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jfloat {
+    crate::render::BAR_LEVEL.take()
+}
+
+/// Left, right, sum and difference: the furthest each went since this was last called.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_reachSinceLastRead(
     env: JNIEnv,
     _class: JClass,
-) -> jstring {
-    jstr(&env, crate::remote::status_json())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteScopeCtl(
-    mut env: JNIEnv,
-    _class: JClass,
-    verb: jni::objects::JString,
-    value: jni::objects::JString,
-) {
-    let verb: String = env.get_string(&verb).map(|s| s.into()).unwrap_or_default();
-    let value: String = env.get_string(&value).map(|s| s.into()).unwrap_or_default();
-    crate::remote::scope_ctl(&verb, &value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSetStreams(
-    _env: JNIEnv,
-    _class: JClass,
-    audio: jni::sys::jboolean,
-    geometry: jni::sys::jboolean,
-) {
-    crate::remote::set_streams(audio != 0, geometry != 0);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSetMuted(
-    _env: JNIEnv,
-    _class: JClass,
-    muted: jni::sys::jboolean,
-) {
-    crate::remote::set_muted(muted != 0);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSetLatencyMode(
-    _env: JNIEnv,
-    _class: JClass,
-    mode: jni::sys::jint,
-) {
-    // Invalid Kotlin values choose the ear-verified safe policy; do not let an
-    // integer narrowing wrap (for example 256 -> tight).
-    let mode = match mode {
-        0 => 0,
-        1 => 1,
-        _ => 2,
-    };
-    crate::remote::set_latency_mode(mode);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSeekMs(
-    _env: JNIEnv,
-    _class: JClass,
-    ms: jni::sys::jlong,
-) {
-    crate::remote::seek_ms(ms.max(0) as u64);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteRequestSources(
-    _env: JNIEnv,
-    _class: JClass,
-) {
-    crate::remote::request_sources();
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSources(
-    env: JNIEnv,
-    _class: JClass,
-) -> jstring {
-    jstr(&env, crate::remote::sources_json())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteChooseSource(
-    mut env: JNIEnv,
-    _class: JClass,
-    id: jni::objects::JString,
-) {
-    let id: String = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
-    crate::remote::choose_source(&id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteBrowse(
-    mut env: JNIEnv,
-    _class: JClass,
-    root: jni::objects::JString,
-    path: jni::objects::JString,
-) {
-    let root: String = env.get_string(&root).map(|s| s.into()).unwrap_or_default();
-    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
-    crate::remote::browse(&root, &path);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteListing(
-    env: JNIEnv,
-    _class: JClass,
-) -> jstring {
-    jstr(&env, crate::remote::listing_json())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remotePlayFile(
-    mut env: JNIEnv,
-    _class: JClass,
-    root: jni::objects::JString,
-    path: jni::objects::JString,
-) {
-    let root: String = env.get_string(&root).map(|s| s.into()).unwrap_or_default();
-    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
-    crate::remote::play_file(&root, &path);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteStopFile(
-    _env: JNIEnv,
-    _class: JClass,
-) {
-    crate::remote::stop_file();
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteRequestArt(
-    mut env: JNIEnv,
-    _class: JClass,
-    id: jni::objects::JString,
-) {
-    let id: String = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
-    crate::remote::request_art(&id);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteArt(
-    env: JNIEnv,
-    _class: JClass,
-) -> jni::sys::jbyteArray {
-    match crate::remote::art_bytes() {
-        Some(bytes) => match env.byte_array_from_slice(&bytes) {
-            Ok(a) => a.into_raw(),
-            Err(_) => std::ptr::null_mut(),
-        },
-        None => std::ptr::null_mut(),
+) -> jni::sys::jfloatArray {
+    let reach: Vec<f32> = crate::render::REACH
+        .iter()
+        .map(|hold| hold.take())
+        .collect();
+    match env.new_float_array(4) {
+        Ok(out) if env.set_float_array_region(&out, 0, &reach).is_ok() => out.into_raw(),
+        _ => std::ptr::null_mut(),
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteMetaGeneration(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jni::sys::jint {
-    crate::remote::meta_generation() as jni::sys::jint
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteArtGeneration(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jni::sys::jint {
-    crate::remote::art_generation() as jni::sys::jint
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteSourcesGeneration(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jni::sys::jint {
-    crate::remote::sources_generation() as jni::sys::jint
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_remoteListingGeneration(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jni::sys::jint {
-    crate::remote::listing_generation() as jni::sys::jint
 }
 
 #[unsafe(no_mangle)]
@@ -731,7 +605,10 @@ pub extern "system" fn Java_dev_phosphor_mobil3_PhosphorNative_scopeStats(
 ) -> jstring {
     let fps = crate::render::FPS_X10.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
     let segs = crate::render::SEGS_LAST.load(std::sync::atomic::Ordering::Relaxed);
-    match env.new_string(format!(r#"{{"fps":{fps:.1},"segs":{segs}}}"#)) {
+    let stats = serde_json::json!({
+        "fps": fps, "segs": segs, "grid_data": crate::render::take_stereo_stats(),
+    });
+    match env.new_string(stats.to_string()) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }

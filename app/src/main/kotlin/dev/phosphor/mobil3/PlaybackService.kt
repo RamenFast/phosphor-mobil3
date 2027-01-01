@@ -1,5 +1,6 @@
 package dev.phosphor.mobil3
 
+import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -15,102 +16,202 @@ import android.media.MediaMetadata as PlatformMediaMetadata
 import android.media.session.MediaController as PlatformMediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState as PlatformPlaybackState
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.ResultReceiver
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.util.Log
 import android.view.KeyEvent
+import android.widget.Toast
+import androidx.core.content.IntentCompat
+import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
-// The deck's Android citizenship: ONE MediaSessionService, ONE MediaSession, TWO players
-// — the local Rust deck (PhosphorPlayer) and the Tailscale bridge deck (RemotePlayer) —
-// swapped with MediaSession.setPlayer(). The loaded deck owns the transport: lock screen,
-// notification, earbuds and Bluetooth all drive whichever deck the session holds.
+// The deck's Android citizenship: ONE MediaSessionService, ONE MediaSession, TWO faces
+// — the local Rust deck (PhosphorPlayer) and the capture mirror (CaptureMirrorPlayer) —
+// swapped with MediaSession.setPlayer(). The loaded face owns the transport: lock screen,
+// notification, earbuds and Bluetooth all drive whichever face the session holds.
 // SimpleBasePlayer does NOT handle audio focus or becoming-noisy — hand-rolled here.
+@androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private lateinit var localPlayer: PhosphorPlayer
-    private lateinit var remotePlayer: RemotePlayer
     private lateinit var capturePlayer: CaptureMirrorPlayer
     private var session: MediaSession? = null
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
-    private var resumeOnFocusGain = false
+    private val focusResume = LocalFocusResume()
     private lateinit var main: Handler
-    private lateinit var connectivityManager: ConnectivityManager
-    private var remotePolling = false
-    private data class RemoteEndpoint(val host: String, val port: Int, val label: String)
-    private var remoteEndpoint: RemoteEndpoint? = null
-    private var remoteNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    private var boundNetwork: Network? = null
-    private var remoteGainApplied = false
     private lateinit var platformSessionManager: MediaSessionManager
     private lateinit var notificationListenerComponent: ComponentName
     private var captureActive = false
     private var captureSessionsListenerRegistered = false
-    private var externalCaptureController: PlatformMediaController? = null
+    private val captureBinding = CaptureControllerBinding<PlatformMediaController>()
+    private val externalCaptureController: PlatformMediaController? get() = captureBinding.current
+    private var externalControllerCallback: PlatformMediaController.Callback? = null
+    private class CaptureWatch(
+        val controller: PlatformMediaController,
+        val callback: PlatformMediaController.Callback,
+        var rank: Int,
+    )
+    private val captureWatches = HashMap<android.media.session.MediaSession.Token, CaptureWatch>()
     private var captureTrackKey: String? = null
     private var captureArtwork: ByteArray? = null
     private var captureArtGeneration = 0
+    private val captureArtThread = HandlerThread("capture-art", Process.THREAD_PRIORITY_BACKGROUND)
+    private val captureArtHandler by lazy { Handler(captureArtThread.looper) }
+    private val captureArt = CaptureArtDesk<PlatformMediaController, Bitmap>(
+        later = { work -> captureArtHandler.postDelayed(work, CaptureArtDesk.QUIET_MS) },
+        read = ::decodeArtworkUri,
+        same = Bitmap::sameAs,
+        press = ::compressArtwork,
+        deliver = { ask, bytes -> main.post { acceptCaptureArtwork(ask, bytes) } },
+    )
+    private val taskRevision = BackgroundLifecycle.policy.revision
+    private val captureOwner = CaptureOwnerToken()
+    private val priorShutdown = retirement.pending
+
+    private sealed interface LocalDeckRequest {
+        data class Tree(val uri: String, val start: Int, val transportRevision: Long) : LocalDeckRequest
+        data class Document(val uri: String, val transportRevision: Long) : LocalDeckRequest
+        data class Path(val path: String, val transportRevision: Long) : LocalDeckRequest
+        data class Release(
+            val stopReaders: Boolean = false,
+            val micRequest: String? = null,
+            val after: () -> Unit,
+        ) : LocalDeckRequest
+        data class Play(
+            val index: Int,
+            val positionMs: Long?,
+            val queueUris: MutableList<String?>,
+            val queuePaths: MutableList<String?>,
+            val titles: List<String>,
+            val fromEof: Boolean = false,
+            val transportRevision: Long,
+        ) : LocalDeckRequest
+
+        data object Close : LocalDeckRequest
+        data object Retain : LocalDeckRequest
+        data class Shutdown(
+            val readers: List<CompletableFuture<String?>>,
+            val completion: CompletableFuture<String?>,
+        ) : LocalDeckRequest
+    }
+
+    private val localDeckExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "local-deck")
+    }
+    private val localDeckRequests = LatestRequestSlot<LocalDeckRequest>(
+        schedule = { task -> localDeckExecutor.execute(task) },
+        consume = { request, isLatest ->
+            runCatching {
+                val error = SourceRetirement.await(priorShutdown)
+                if (error == null) runLocalDeckRequest(request, isLatest)
+                else {
+                    if (request is LocalDeckRequest.Shutdown) {
+                        request.completion.complete(error)
+                        main.post { if (!destroying) stopSelf() }
+                    }
+                    reportLocal("Previous source did not stop: $error", isLatest)
+                }
+            }
+                .onFailure {
+                    if (request is LocalDeckRequest.Shutdown) {
+                        request.completion.complete("Source shutdown failed: ${it.message}")
+                        main.post { if (!destroying) stopSelf() }
+                    }
+                    Log.e(TAG, "local deck request failed", it)
+                    reportLocal("Local audio failed: ${it.message}. Choose a readable file or folder and retry", isLatest)
+                    finishSelection(isLatest)
+                }
+        },
+    )
+    @Volatile private var destroying = false
+    @Volatile private var stopping = false
+    private var facesReleased = false
+    // These fields belong only to localDeckExecutor.
+    private var openedLocalPath: String? = null
+    private var openedLocalQueuePaths: MutableList<String?>? = null
+    private var openedLocalIndex = -1
+    private val stopSequence = AtomicLong()
+    private val localQueuePolicy = LocalQueuePolicy()
+    private val playbackTruth = PlaybackTruth()
+    private val sourceSurvival = LocalSourceSurvival()
+    private val sourceWake = SourceWakeLock.forOwner(this, "playback")
+    private var advancingAtEnd = false
+
+    // Player events own local transport truth.
+    private fun updatePlaybackWake() = synchronized(sourceSurvival) {
+        when (session?.player) {
+            localPlayer -> sourceWake.localChanged(
+                published = !stopping && !destroying && !sourceSurvival.loss().native && localPlayer.queueSize() > 0,
+                playing = localPlayer.isPlaying,
+                ready = localPlayer.playbackState == Player.STATE_READY,
+                failed = localPlayer.playerError != null,
+            )
+            capturePlayer, null -> sourceWake.stop()
+            else -> Unit
+        }
+    }
+
+    private fun retireNativeWake() = synchronized(sourceSurvival) {
+        sourceSurvival.nativeReplacing()
+        sourceWake.stop()
+    }
 
     private val activePlayer: Player get() = session?.player ?: localPlayer
 
     private val activeSessionsChanged =
-        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            if (captureActive) chooseCaptureController(controllers.orEmpty())
-        }
-
-    private val externalControllerCallback = object : PlatformMediaController.Callback() {
-        override fun onMetadataChanged(metadata: PlatformMediaMetadata?) {
-            if (captureActive) publishCaptureMetadata(metadata)
-        }
-
-        override fun onPlaybackStateChanged(state: PlatformPlaybackState?) {
-            if (captureActive) publishCapturePlayback(state)
-        }
-
-        override fun onSessionDestroyed() {
+        MediaSessionManager.OnActiveSessionsChangedListener {
             if (captureActive) refreshCaptureController()
         }
-    }
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (stopping || destroying) return
             if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                localPlayer.recordTransportIntent(false)
                 activePlayer.playWhenReady = false // route died -> pause, never blast
             }
         }
     }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (stopping || destroying) return@OnAudioFocusChangeListener
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                resumeOnFocusGain = false
+                localPlayer.recordTransportIntent(false)
+                focusResume.cancel()
                 activePlayer.playWhenReady = false
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                resumeOnFocusGain = activePlayer.playWhenReady
+                val wasPlaying = activePlayer.playWhenReady
+                localPlayer.recordTransportIntent(false)
                 activePlayer.playWhenReady = false
+                focusResume.arm(wasPlaying, localPlayer.transportRevision())
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                if (resumeOnFocusGain) {
-                    resumeOnFocusGain = false
+                if (focusResume.take(localPlayer.transportRevision())) {
                     activePlayer.playWhenReady = true
                 }
             }
@@ -118,6 +219,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val focusOnPlay = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (!stopping && !destroying) updatePlaybackWake()
+        }
+
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (playWhenReady) requestFocus()
         }
@@ -127,35 +232,34 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         // Fresh service = nothing staged is open yet: sweep every transient audio copy
         // (settings/prefs untouched). Covers force-stop exits that skip onDestroy.
-        Thread { pruneStaged() }.start()
+        // Prune only on the serial deck worker after it knows which staged file to retain.
         main = Handler(mainLooper)
+        captureArtThread.start()
+        owner = this
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-        connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         platformSessionManager = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
         notificationListenerComponent =
             ComponentName(this, CaptureNotificationListenerService::class.java)
         localPlayer = PhosphorPlayer(mainLooper)
-        remotePlayer = RemotePlayer(mainLooper)
         capturePlayer = CaptureMirrorPlayer(mainLooper).apply {
             playPauseRouter = ::routeCapturePlayPause
-            // Without notification access there is no controller — but media KEYS need
-            // no permission and the system routes them to the active app (Ben's next/
-            // back-dead-on-capture repro, 07-18). Precise controller when we have one,
-            // system-wide key otherwise.
-            nextRouter = {
-                externalCaptureController?.transportControls?.skipToNext()
-                    ?: dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+            nextRouter = { routeCaptureSkip(next = true) }
+            previousRouter = { routeCaptureSkip(next = false) }
+            seekRouter = { position ->
+                externalCaptureController?.let { controller ->
+                    val state = controller.playbackState
+                    val duration = controller.metadata?.getLong(PlatformMediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                    if (CaptureMirrorPolicy.seekable(state?.state ?: PlatformPlaybackState.STATE_NONE,
+                            state?.actions ?: 0L, duration)) {
+                        controller.transportControls.seekTo(position.coerceIn(0L, duration))
+                    }
+                }
             }
-            previousRouter = {
-                externalCaptureController?.transportControls?.skipToPrevious()
-                    ?: dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-            }
-            seekRouter = { externalCaptureController?.transportControls?.seekTo(it) }
         }
         localPlayer.onSwitchTrack = ::stageAndOpen
-        remotePlayer.onStopRequested = ::stopRemote
+        localPlayer.onSeek = ::seekLocalDeck
+        localPlayer.onStopRequested = ::closeLocalDeck
         localPlayer.addListener(focusOnPlay)
-        remotePlayer.addListener(focusOnPlay)
         val sessionActivity = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -169,6 +273,7 @@ class PlaybackService : MediaSessionService() {
         // service's notification machinery never engages.
         addSession(session!!)
         registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        captureOwner.restore(CaptureService.currentOwnerId(), ::beginCaptureMirror)
     }
 
     // Swap which deck the one session controls. Main thread only; both players live on
@@ -176,38 +281,41 @@ class PlaybackService : MediaSessionService() {
     private fun switchTo(target: Player) {
         val s = session ?: return
         if (s.player === target) return
+        sourceWake.stop()
         if (target !== capturePlayer && captureActive) {
             leaveCaptureMirror()
             startService(
-                Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP)
-            )
-        }
-        if (target === remotePlayer) {
-            // Entering remote: silence the other feeders (one scope ring, one owner).
-            localPlayer.playWhenReady = false
-            startService(
-                Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP)
+                CaptureService.stopIntent(this)
             )
         }
         s.setPlayer(target)
+        updatePlaybackWake()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (stopping || destroying || !BackgroundLifecycle.accepts(intent)) return START_NOT_STICKY
+        if (BackgroundLifecycle.policy.removed) {
+            // A retained source may receive transport commands, never a new source intent.
+            if (intent?.action in SOURCE_ACTIONS || intent?.hasExtra(EXTRA_OPEN) == true) return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_CAPTURE_STARTED -> {
+                val ownerId = intent.getLongExtra(CaptureService.EXTRA_CAPTURE_OWNER, -1)
+                if (!CaptureService.isOwner(ownerId)) return START_NOT_STICKY
+                captureOwner.attach(ownerId)
+                // Startup already followed the explicit source-release request. This is status,
+                // not a new source selection that can supersede a later tree request.
                 beginCaptureMirror()
                 return START_NOT_STICKY
             }
-            ACTION_CAPTURE_STOPPED -> {
-                endCaptureMirror()
-                return START_NOT_STICKY
-            }
+            ACTION_CAPTURE_STOPPED -> Unit // Retired untagged action cannot clear a current owner.
             ACTION_CAPTURE_ACCESS_CHANGED -> {
                 if (captureActive) {
                     if (intent.getBooleanExtra(EXTRA_CAPTURE_ACCESS_GRANTED, false)) {
                         registerCaptureSessionsListener()
                         refreshCaptureController()
                     } else {
+                        unregisterCaptureSessionsListener()
                         clearExternalCaptureController()
                         publishCaptureMetadata(null)
                         publishCapturePlayback(null)
@@ -215,71 +323,59 @@ class PlaybackService : MediaSessionService() {
                 }
                 return START_NOT_STICKY
             }
-            ACTION_REMOTE_CONNECT -> {
-                val host = intent.getStringExtra(EXTRA_HOST) ?: return START_NOT_STICKY
-                val port = intent.getIntExtra(EXTRA_PORT, 45777)
-                val label = intent.getStringExtra(EXTRA_LABEL) ?: host
-                startRemote(host, port, label)
+            ACTION_OPEN_CAPTURE_SOURCE -> {
+                openCaptureSource()
                 return START_NOT_STICKY
             }
-            ACTION_REMOTE_DISCONNECT -> {
-                stopRemote()
+            ACTION_RELEASE_LOCAL -> {
+                beginLocalSelection()
+                val reply = IntentCompat.getParcelableExtra(intent, EXTRA_RELEASE_REPLY, ResultReceiver::class.java)
+                localDeckRequests.enqueue(LocalDeckRequest.Release(
+                    stopReaders = true,
+                    micRequest = intent.getStringExtra(CaptureService.EXTRA_MIC_REQUEST),
+                ) {
+                    reply?.send(0, Bundle().apply {
+                        putLong(EXTRA_SOURCE_REVISION, localSourcePublication.current.revision)
+                    })
+                })
                 return START_NOT_STICKY
             }
-            ACTION_REMOTE_POLICY_CHANGED -> {
-                remoteEndpoint?.let { configureRemoteNetwork(it) }
+            ACTION_OPEN_TREE -> {
+                beginLocalSelection()
+                intent.getStringExtra(EXTRA_TREE_URI)?.let { uri ->
+                    localDeckRequests.enqueue(LocalDeckRequest.Tree(uri, intent.getIntExtra(EXTRA_QUEUE_START, 0), localPlayer.transportRevision()))
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_OPEN_DOCUMENT -> {
+                beginLocalSelection()
+                intent.getStringExtra(EXTRA_DOCUMENT_URI)?.let { uri ->
+                    localDeckRequests.enqueue(LocalDeckRequest.Document(uri, localPlayer.transportRevision()))
+                }
                 return START_NOT_STICKY
             }
         }
         intent?.getStringExtra(EXTRA_OPEN)?.let { path ->
-            // Clear the local face before taking the session back; otherwise its previous
-            // track can flash between the remote reset and this new file opening.
-            localPlayer.setQueue(
-                listOf(PhosphorPlayer.QueueEntry(path, path.substringAfterLast('/'))), 0
-            )
-            queuePaths = mutableListOf(path)
-            queueUris = mutableListOf(null)
-            if (session?.player === remotePlayer) stopRemote()
-            stageAndOpen(0)
-        }
-        if (intent?.action == ACTION_OPEN_QUEUE) {
-            val uris = intent.getStringArrayListExtra(EXTRA_QUEUE_URIS) ?: arrayListOf()
-            val titles = intent.getStringArrayListExtra(EXTRA_QUEUE_TITLES) ?: arrayListOf()
-            val start = intent.getIntExtra(EXTRA_QUEUE_START, 0)
-            queueUris = uris.map { it as String? }.toMutableList()
-            queuePaths = MutableList(uris.size) { null }
-            localPlayer.setQueue(
-                uris.mapIndexed { i, _ ->
-                    PhosphorPlayer.QueueEntry("", titles.getOrElse(i) { "track ${i + 1}" })
-                },
-                start,
-            )
-            if (session?.player === remotePlayer) stopRemote()
-            stageAndOpen(start)
+            beginLocalSelection()
+            localDeckRequests.enqueue(LocalDeckRequest.Path(path, localPlayer.transportRevision()))
         }
         return super.onStartCommand(intent, flags, startId)
     }
 
     // ── Phone-local capture face: external Android session → our ONE MediaSession. ──
     private fun beginCaptureMirror() {
+        sourceWake.stop() // The mirror never owns the projection or its screen lock.
+        CaptureMirrorPolicy.attach(session?.player, capturePlayer) { session?.setPlayer(it) }
         if (captureActive) {
             refreshCaptureController()
             return
         }
-        // Capture supersedes either deck without creating a second MediaSession.
-        if (session?.player === remotePlayer) {
-            remotePolling = false
-            remoteEndpoint = null
-            PhosphorNative.remoteDisconnect()
-            clearRemoteNetwork()
-            remotePlayer.reset()
-        }
-        localPlayer.playWhenReady = false
+        // Capture supersedes the deck without creating a second MediaSession.
+        localPlayer.setPublishedPlaying(false)
         captureActive = true
         captureTrackKey = null
         captureArtwork = null
         capturePlayer.activate()
-        session?.setPlayer(capturePlayer)
         registerCaptureSessionsListener()
         refreshCaptureController()
     }
@@ -294,17 +390,24 @@ class PlaybackService : MediaSessionService() {
     private fun leaveCaptureMirror() {
         if (!captureActive) return
         captureActive = false
+        captureOwner.clear()
         captureArtGeneration++
         captureTrackKey = null
         captureArtwork = null
         clearExternalCaptureController()
+        unregisterCaptureSessionsListener()
+        capturePlayer.reset()
+        publishObservedCaptureState(PlatformPlaybackState.STATE_NONE)
+    }
+
+    private fun unregisterCaptureSessionsListener() {
+        syncCaptureWatches(emptyList())
         if (captureSessionsListenerRegistered) {
             runCatching {
                 platformSessionManager.removeOnActiveSessionsChangedListener(activeSessionsChanged)
             }
             captureSessionsListenerRegistered = false
         }
-        capturePlayer.reset()
     }
 
     private fun registerCaptureSessionsListener() {
@@ -320,62 +423,171 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun refreshCaptureController() {
+    private fun refreshCaptureController(excluded: android.media.session.MediaSession.Token? = null) {
         if (!captureActive) return
         val controllers = runCatching {
             platformSessionManager.getActiveSessions(notificationListenerComponent)
         }.getOrElse {
+            unregisterCaptureSessionsListener()
             clearExternalCaptureController()
             publishCaptureMetadata(null)
             publishCapturePlayback(null)
             return
         }
-        chooseCaptureController(controllers)
+        chooseCaptureController(controllers.filter { it.sessionToken != excluded })
     }
 
     /**
-     * Never mirror Phosphor itself. Prefer PLAYING, then another active state, then a
-     * metadata-bearing session; retain the current controller on an exact tie.
+     * Watch every other app's session, not only the mirrored one: the system does not
+     * announce that a second app started playing, so without this the title stays on
+     * whichever app was mirrored first. Only a change of rank asks for a new choice.
+     */
+    private fun syncCaptureWatches(candidates: List<PlatformMediaController>) {
+        val live = candidates.map { it.sessionToken }.toSet()
+        for (token in captureWatches.keys.filter { it !in live }) {
+            captureWatches.remove(token)?.let { watch ->
+                runCatching { watch.controller.unregisterCallback(watch.callback) }
+            }
+        }
+        for (controller in candidates) {
+            val token = controller.sessionToken
+            val rank = CaptureSessionChoice.rank(
+                controller.playbackState?.state ?: PlatformPlaybackState.STATE_NONE
+            )
+            val watch = captureWatches[token]
+            if (watch != null) {
+                watch.rank = rank
+                continue
+            }
+            val callback = object : PlatformMediaController.Callback() {
+                override fun onPlaybackStateChanged(state: PlatformPlaybackState?) {
+                    val mine = captureWatches[token] ?: return
+                    val now = CaptureSessionChoice.rank(
+                        state?.state ?: PlatformPlaybackState.STATE_NONE
+                    )
+                    if (now == mine.rank) return
+                    mine.rank = now
+                    if (captureActive) refreshCaptureController()
+                }
+            }
+            if (runCatching { controller.registerCallback(callback, main) }.isSuccess) {
+                captureWatches[token] = CaptureWatch(controller, callback, rank)
+            }
+        }
+    }
+
+    /**
+     * Never mirror Phosphor itself. The choice is [CaptureSessionChoice]; the mirrored
+     * session is rebound only when the choice lands on a different session.
      */
     private fun chooseCaptureController(controllers: List<PlatformMediaController>) {
         val candidates = controllers.filter { it.packageName != packageName }
-        val chosen = candidates.maxWithOrNull(
-            compareBy<PlatformMediaController> {
-                it.playbackState?.state == PlatformPlaybackState.STATE_PLAYING
-            }.thenBy {
-                it.playbackState?.state in ACTIVE_PLATFORM_STATES
-            }.thenBy {
-                it.metadata != null
-            }.thenBy {
-                it === externalCaptureController
-            }
+        syncCaptureWatches(candidates)
+        val currentToken = externalCaptureController?.sessionToken
+        val chosen = candidates.getOrNull(
+            CaptureSessionChoice.pick(candidates.map {
+                CaptureSessionChoice.Candidate(
+                    state = it.playbackState?.state ?: PlatformPlaybackState.STATE_NONE,
+                    hasMetadata = it.metadata != null,
+                    isCurrent = it.sessionToken == currentToken,
+                )
+            })
         )
-        if (chosen !== externalCaptureController) {
+        if (chosen?.sessionToken != currentToken) {
+            AcceptanceTrace.record("capture_binding") {
+                "old=${System.identityHashCode(externalCaptureController)} new=${System.identityHashCode(chosen)}"
+            }
             clearExternalCaptureController()
-            externalCaptureController = chosen
-            chosen?.registerCallback(externalControllerCallback, main)
+            val isCurrent = captureBinding.bind(chosen)
+            if (chosen != null) {
+                val callback = object : PlatformMediaController.Callback() {
+                    override fun onMetadataChanged(metadata: PlatformMediaMetadata?) {
+                        if (captureActive && isCurrent()) publishCaptureMetadata(metadata)
+                    }
+
+                    override fun onPlaybackStateChanged(state: PlatformPlaybackState?) {
+                        AcceptanceTrace.record("capture_callback") {
+                            "owner=${System.identityHashCode(chosen)} current=${captureActive && isCurrent()} state=${state?.state}"
+                        }
+                        if (captureActive && isCurrent()) {
+                            publishCaptureMetadata(chosen.metadata)
+                            publishCapturePlayback(state)
+                        }
+                    }
+
+                    override fun onSessionDestroyed() {
+                        if (captureActive && isCurrent()) {
+                            clearExternalCaptureController()
+                            publishCaptureMetadata(null)
+                            publishCapturePlayback(null)
+                            refreshCaptureController(chosen.sessionToken)
+                        }
+                    }
+                }
+                externalControllerCallback = callback
+                runCatching { chosen.registerCallback(callback, main) }.onFailure {
+                    clearExternalCaptureController()
+                }
+            }
             captureTrackKey = null
             captureArtwork = null
             captureArtGeneration++
         }
-        publishCaptureMetadata(chosen?.metadata)
-        publishCapturePlayback(chosen?.playbackState)
+        publishCaptureMetadata(externalCaptureController?.metadata)
+        publishCapturePlayback(externalCaptureController?.playbackState)
     }
 
     private fun clearExternalCaptureController() {
-        externalCaptureController?.let {
-            runCatching { it.unregisterCallback(externalControllerCallback) }
+        val previous = externalCaptureController
+        captureBinding.bind(null)
+        externalControllerCallback?.let { callback ->
+            runCatching { previous?.unregisterCallback(callback) }
         }
-        externalCaptureController = null
+        externalControllerCallback = null
         captureArtGeneration++
         captureTrackKey = null
         captureArtwork = null
     }
 
+    // The "open external player" key. The mirrored app's own now-playing screen comes first
+    // (the door its media notification uses), its launcher screen second. Phosphor is on
+    // screen when the key is pressed, so both are foreground starts.
+    private fun openCaptureSource() {
+        val controller = externalCaptureController ?: return
+        fun nowPlaying(): Boolean {
+            val pending = controller.sessionActivity ?: return false
+            val options = if (Build.VERSION.SDK_INT >= 34) {
+                val mode = if (Build.VERSION.SDK_INT >= 36) {
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE
+                } else {
+                    @Suppress("DEPRECATION")
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                }
+                ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(mode).toBundle()
+            } else null
+            pending.send(this, 0, null, null, null, null, options)
+            return true
+        }
+        fun launcher(): Boolean {
+            startActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setPackage(controller.packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return true
+        }
+        val door = ExternalPlayerPolicy.open(::nowPlaying, ::launcher)
+        Log.i(TAG, "open external player: door=$door")
+        if (door < 0 && !destroying && !stopping) {
+            Toast.makeText(this, "That player has no screen to open", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun publishCaptureMetadata(metadata: PlatformMediaMetadata?) {
         if (!captureActive) return
         val controller = externalCaptureController
-        if (metadata == null || controller == null) {
+        if (metadata == null || controller == null ||
+            !CaptureMirrorPolicy.available(controller.playbackState?.state ?: PlatformPlaybackState.STATE_NONE)) {
             captureTrackKey = null
             captureArtwork = null
             captureArtGeneration++
@@ -430,60 +642,49 @@ class PlaybackService : MediaSessionService() {
             captureArtwork,
         )
         if (bitmap != null || artUri != null) {
-            resolveCaptureArtwork(controller, nextTrackKey, bitmap, artUri)
+            captureArt.ask(CaptureArtDesk.Ask(controller, nextTrackKey, ++captureArtGeneration, bitmap, artUri))
         }
     }
 
     private fun publishCapturePlayback(state: PlatformPlaybackState?) {
         if (!captureActive) return
-        // Transport is ALWAYS offered while capturing: with a controller we route
-        // precisely; without one the routers fall back to system media keys — so the
-        // console and notification never show a dead face (Ben's repro, 07-18).
-        val guaranteed = PlatformPlaybackState.ACTION_PLAY or
-            PlatformPlaybackState.ACTION_PAUSE or
-            PlatformPlaybackState.ACTION_PLAY_PAUSE or
-            PlatformPlaybackState.ACTION_SKIP_TO_NEXT or
-            PlatformPlaybackState.ACTION_SKIP_TO_PREVIOUS
+        AcceptanceTrace.record("capture_publish") {
+            "owner=${System.identityHashCode(externalCaptureController)} state=${state?.state} actions=${state?.actions}"
+        }
+        if (state == null || !CaptureMirrorPolicy.available(state.state)) publishCaptureMetadata(null)
         capturePlayer.updatePlayback(
             state = state?.state ?: PlatformPlaybackState.STATE_NONE,
-            actions = (state?.actions ?: 0L) or guaranteed,
+            actions = state?.actions ?: 0L,
             positionMs = state?.position ?: C.TIME_UNSET,
             positionUpdateElapsedMs = state?.lastPositionUpdateTime ?: SystemClock.elapsedRealtime(),
         )
+        publishObservedCaptureState(state?.state ?: PlatformPlaybackState.STATE_NONE)
     }
 
-    /** Resolve either platform Bitmap or ART_URI off-main, then publish compressed bytes. */
-    private fun resolveCaptureArtwork(
-        owner: PlatformMediaController,
-        trackKey: String,
-        bitmap: Bitmap?,
-        artUri: String?,
-    ) {
-        val generation = ++captureArtGeneration
-        Thread({
-            val decoded = bitmap ?: artUri?.let(::decodeArtworkUri)
-            val bytes = decoded?.let(::compressArtwork)
-            main.post {
-                if (
-                    captureActive &&
-                    externalCaptureController === owner &&
-                    captureTrackKey == trackKey &&
-                    captureArtGeneration == generation
-                ) {
-                    captureArtwork = bytes?.takeIf { it.isNotEmpty() }
-                    capturePlayer.setArtwork(captureArtwork)
-                }
-            }
-        }, "capture-art").start()
+    private fun publishObservedCaptureState(state: Int) {
+        val current = session ?: return
+        val extras = current.sessionExtras
+        if (extras.containsKey(CaptureMirrorPolicy.OBSERVED_STATE) &&
+            extras.getInt(CaptureMirrorPolicy.OBSERVED_STATE) == state) return
+        current.setSessionExtras(Bundle(extras).apply {
+            putInt(CaptureMirrorPolicy.OBSERVED_STATE, state)
+        })
+    }
+
+    private fun acceptCaptureArtwork(ask: CaptureArtDesk.Ask<PlatformMediaController, Bitmap>, bytes: ByteArray?) {
+        if (!captureActive || externalCaptureController !== ask.owner) return
+        if (captureTrackKey != ask.trackKey || captureArtGeneration != ask.generation) return
+        val art = bytes?.takeIf { it.isNotEmpty() }
+        if (art === captureArtwork) return
+        captureArtwork = art
+        capturePlayer.setArtwork(art)
     }
 
     private fun decodeArtworkUri(value: String): Bitmap? = runCatching {
-        val uri = Uri.parse(value)
+        val uri = value.toUri()
+        // The app has no network permission: web art links are skipped, local ones are read.
         val stream = when (uri.scheme?.lowercase()) {
-            "http", "https" -> URL(value).openConnection().apply {
-                connectTimeout = 4_000
-                readTimeout = 4_000
-            }.getInputStream()
+            "http", "https" -> null
             else -> contentResolver.openInputStream(uri)
         }
         stream?.use(BitmapFactory::decodeStream)
@@ -493,11 +694,9 @@ class PlaybackService : MediaSessionService() {
         val largest = maxOf(source.width, source.height)
         val scaled = if (largest > MAX_ART_EDGE) {
             val scale = MAX_ART_EDGE.toFloat() / largest
-            Bitmap.createScaledBitmap(
-                source,
+            source.scale(
                 (source.width * scale).toInt().coerceAtLeast(1),
                 (source.height * scale).toInt().coerceAtLeast(1),
-                true,
             )
         } else source
         ByteArrayOutputStream().use { out ->
@@ -509,18 +708,14 @@ class PlaybackService : MediaSessionService() {
         }
     }.getOrNull()
 
-    /** System-wide media key: routes to the active app, no permission needed. */
-    private fun dispatchSystemMediaKey(code: Int) {
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
-    }
-
     private fun routeCapturePlayPause(play: Boolean) {
-        val controller = externalCaptureController ?: run {
-            dispatchSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            return
-        }
-        val actions = controller.playbackState?.actions ?: 0L
+        AcceptanceTrace.record("capture_request") { "play=$play" }
+        localPlayer.recordTransportIntent(play)
+        val controller = externalCaptureController ?: return
+        val state = controller.playbackState ?: return
+        if (!CaptureMirrorPolicy.available(state.state)) return
+        if (play == CaptureMirrorPolicy.playing(state.state)) return
+        val actions = state.actions
         val directAction = if (play) PlatformPlaybackState.ACTION_PLAY else PlatformPlaybackState.ACTION_PAUSE
         if (actions and directAction != 0L) {
             if (play) controller.transportControls.play() else controller.transportControls.pause()
@@ -534,12 +729,18 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    // ── The queue engine: SAF URIs staged into files/staged on demand, next prefetched.
-    //    Staged copies are TRANSIENT: pruned on service create/destroy and after every
-    //    open (441 MB of forgotten .wav copies taught this — Ben's storage audit). ──
+    private fun routeCaptureSkip(next: Boolean) {
+        val controller = externalCaptureController ?: return
+        val state = controller.playbackState ?: return
+        val action = if (next) PlatformPlaybackState.ACTION_SKIP_TO_NEXT else PlatformPlaybackState.ACTION_SKIP_TO_PREVIOUS
+        if (!CaptureMirrorPolicy.supports(state.state, state.actions, action)) return
+        if (next) controller.transportControls.skipToNext() else controller.transportControls.skipToPrevious()
+    }
+
+    // Queue documents are staged on demand and removed on startup, shutdown, and track changes.
     private var queueUris: MutableList<String?> = mutableListOf()
     private var queuePaths: MutableList<String?> = mutableListOf()
-    private var stageGen = 0
+    private var queueTitles: List<String> = emptyList()
 
     private fun stagedRoot() = java.io.File(filesDir, "staged").apply { mkdirs() }
 
@@ -564,45 +765,422 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun stagedPath(i: Int): String? {
-        queuePaths.getOrNull(i)?.let { return it }
-        val uriStr = queueUris.getOrNull(i) ?: return null
-        val uri = android.net.Uri.parse(uriStr ?: return null)
+    private fun stagedPath(
+        i: Int,
+        requestUris: MutableList<String?>,
+        requestPaths: MutableList<String?>,
+    ): String? {
+        requestPaths.getOrNull(i)?.let { return it }
+        val uriStr = requestUris.getOrNull(i) ?: return null
+        val uri = uriStr.toUri()
         val name = "q$i-" + (uri.lastPathSegment ?: "track").substringAfterLast('/')
             .substringAfterLast(':').replace('/', '_')
-        val dst = java.io.File(stagedRoot(), "queue/$name")
-        dst.parentFile?.mkdirs()
-        return runCatching {
-            contentResolver.openInputStream(uri)?.use { input ->
-                dst.outputStream().use { input.copyTo(it) }
-            }
-            dst.absolutePath.also { queuePaths[i] = it }
-        }.getOrNull()
+        val dst = java.io.File(stagedRoot(), "queue/${java.util.UUID.randomUUID()}-${name.takeLast(96)}")
+        return stageAudioFile(dst) { contentResolver.openInputStream(uri) }
+            .also { requestPaths[i] = it }
+    }
+
+    /**
+     * The deck refused [staged]: the phone's own decoders turn it into a WAV beside it.
+     * Null means skip the track; the reason has been reported unless a newer request took over.
+     */
+    private fun phoneDecoded(staged: String, title: String, isLatest: () -> Boolean, quiet: Boolean = false): String? {
+        val wav = java.io.File(stagedRoot(), "queue/${java.util.UUID.randomUUID()}.wav")
+        val current = { !destroying && !stopping && isLatest() }
+        val outcome = decodeWithPhone(java.io.File(staged), wav, stagedRoot().usableSpace, current) {
+            if (!quiet) reportLocal("Converting $title", isLatest)
+        }
+        if (outcome == PhoneDecode.Outcome.WAV && PhosphorNative.deckValidate(wav.absolutePath)) return wav.absolutePath
+        wav.delete()
+        if (!quiet) when (outcome) {
+            PhoneDecode.Outcome.CANCELLED -> Unit
+            PhoneDecode.Outcome.NO_SPACE -> reportLocal("Skipped $title: not enough free space to convert it", isLatest)
+            else -> reportLocal("Skipped $title: no decodable audio, choose another file", isLatest)
+        }
+        return null
+    }
+
+    /**
+     * The next track, staged while this one plays: converted now if the deck cannot read it, so
+     * the change of track does not wait. Returns the path to keep, or null when a newer request took over.
+     */
+    private fun convertedAhead(staged: String, index: Int, request: LocalDeckRequest.Play, isLatest: () -> Boolean): String? {
+        if (request.queueUris[index] == null || PhosphorNative.deckValidate(staged)) return staged
+        val wav = phoneDecoded(staged, request.titles[index], isLatest, quiet = true)
+        if (destroying || stopping || !isLatest()) return null
+        if (wav == null) return staged
+        java.io.File(staged).delete()
+        request.queuePaths[index] = wav
+        return wav
     }
 
     private fun stageAndOpen(i: Int) {
-        val gen = ++stageGen
-        Thread {
-            val path = stagedPath(i)
-            if (path != null && gen == stageGen && PhosphorNative.deckOpen(path)) {
-                requestFocus()
-                main.post {
-                    if (gen != stageGen) return@post
-                    switchTo(localPlayer)
-                    localPlayer.onTrackOpened()
-                    startEndWatcher()
-                }
-                // Prefetch the next entry so the gapless hand-off has a local file ready,
-                // then drop every other staged copy — two tracks is the whole budget.
-                val next = if (i + 1 < queueUris.size) stagedPath(i + 1) else null
-                queuePaths.indices.forEach { j ->
-                    if (j != i && queuePaths[j] != null && queuePaths[j] != next) {
-                        queuePaths[j] = null
+        enqueueLocalPlay(i, positionMs = null)
+    }
+
+    private fun seekLocalDeck(i: Int, positionMs: Long) {
+        enqueueLocalPlay(i, positionMs.coerceAtLeast(0L))
+    }
+
+    private fun enqueueLocalPlay(i: Int, positionMs: Long?) {
+        if (destroying || stopping) return
+        beginLocalSelection()
+        localDeckRequests.enqueue(
+            LocalDeckRequest.Play(i, positionMs, queueUris, queuePaths, queueTitles, advancingAtEnd, localPlayer.transportRevision())
+        )
+    }
+
+    private fun closeLocalDeck() {
+        if (!destroying && !stopping) {
+            beginLocalSelection()
+            localDeckRequests.enqueue(LocalDeckRequest.Close)
+        }
+    }
+
+    private fun runLocalDeckRequest(
+        request: LocalDeckRequest,
+        isLatest: () -> Boolean,
+    ) {
+        when (request) {
+            is LocalDeckRequest.Shutdown -> {
+                // Terminal work runs even if Android destroys the service while readers stop.
+                var failure: String? = null
+                fun stop(action: () -> Unit) {
+                    runCatching(action).onFailure {
+                        failure = failure ?: "Source shutdown failed: ${it.message}"
+                        Log.e(TAG, "Owned source shutdown failed", it)
                     }
                 }
-                pruneStaged(setOfNotNull(path, next))
+                stop { if (openedLocalPath != null) closeOpenedLocal() else playbackTruth.closed() }
+                request.readers.forEach { reader ->
+                    val error = runCatching { reader.get(4, TimeUnit.SECONDS) }
+                        .getOrElse { "Reader shutdown did not complete: ${it.message}" }
+                    if (error != null) Log.e(TAG, "Task source shutdown: $error")
+                }
+                stop { pruneStaged() }
+                // This barrier fences native deck ownership only. A later selection must
+                // retry the actual mic/capture owners, not inherit an immutable timeout.
+                request.completion.complete(failure)
+                main.post { if (!destroying) stopSelf() }
             }
-        }.start()
+            LocalDeckRequest.Retain -> {
+                // A prepared but unpublished replacement is not a source that may linger.
+                val lost = sourceSurvival.loss().native
+                if (lost) {
+                    if (openedLocalPath != null) closeOpenedLocal() else playbackTruth.closed()
+                } else playbackTruth.retain(isLatest)
+                main.post {
+                    if (!destroying && !stopping && isLatest()) {
+                        localQueuePolicy.failed(preservesNative = !lost)
+                        if (lost) {
+                            localPlayer.setPublishedPlaying(false)
+                            localPlayer.setQueue(emptyList(), 0)
+                        }
+                    }
+                }
+            }
+            LocalDeckRequest.Close -> {
+                retireNativeWake()
+                closeOpenedLocal()
+            }
+            is LocalDeckRequest.Release -> {
+                if (request.stopReaders && !releaseReaders(isLatest, request.micRequest)) return
+                retireNativeWake()
+                closeOpenedLocal()
+                if (!destroying && !stopping && isLatest()) main.post {
+                    if (!destroying && !stopping && isLatest()) {
+                        localPlayer.setPublishedPlaying(false)
+                        localPlayer.setQueue(emptyList(), 0)
+                        queueUris = mutableListOf()
+                        queuePaths = mutableListOf()
+                        queueTitles = emptyList()
+                        sourceSurvival.published()
+                        updatePlaybackWake()
+                        localSourcePublication.published(LocalSourcePublication.Source.OTHER)
+                        request.after()
+                    }
+                }
+            }
+            is LocalDeckRequest.Tree -> {
+                val tree = request.uri.toUri()
+                val current = { !destroying && !stopping && isLatest() }
+                val source = DocumentTreeSource(contentResolver, tree, current)
+                val entries = FolderTreeWalker(source::children, current) { _, error ->
+                    reportLocal(error, isLatest)
+                }.walk(DocumentsContract.getTreeDocumentId(tree))
+                if (!current()) return
+                if (entries.isEmpty()) {
+                    reportLocal("No supported audio in this tree, choose another folder", isLatest)
+                    finishSelection(isLatest)
+                    return
+                }
+                runLocalPlayRequest(LocalDeckRequest.Play(
+                    request.start.coerceIn(entries.indices), null,
+                    entries.mapTo(mutableListOf<String?>()) {
+                        DocumentsContract.buildDocumentUriUsingTree(tree, it.id).toString()
+                    },
+                    MutableList(entries.size) { null }, entries.map { it.name },
+                    transportRevision = request.transportRevision,
+                ), isLatest)
+            }
+            is LocalDeckRequest.Document -> {
+                val uri = request.uri.toUri()
+                val title = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "track"
+                runLocalPlayRequest(LocalDeckRequest.Play(
+                    0, null, mutableListOf(request.uri), mutableListOf(null), listOf(title),
+                    transportRevision = request.transportRevision,
+                ), isLatest)
+            }
+            is LocalDeckRequest.Path -> runLocalPlayRequest(LocalDeckRequest.Play(
+                0, null, mutableListOf(null), mutableListOf(request.path),
+                listOf(request.path.substringAfterLast('/')),
+                transportRevision = request.transportRevision,
+            ), isLatest)
+            is LocalDeckRequest.Play -> runLocalPlayRequest(request, isLatest)
+        }
+    }
+
+    private fun closeOpenedLocal() {
+        playbackTruth.closed()
+        PhosphorNative.deckClose()
+        openedLocalPath = null
+        openedLocalQueuePaths = null
+        openedLocalIndex = -1
+    }
+
+    private fun reportLocal(message: String, isLatest: () -> Boolean) {
+        Log.w(TAG, "local audio: $message")
+        main.post {
+            if (!destroying && !stopping && isLatest()) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun finishSelection(isLatest: () -> Boolean) {
+        if (destroying || stopping || !isLatest()) return
+        if (sourceSurvival.loss().native) {
+            closeOpenedLocal()
+            publishNativeFailure(isLatest)
+            return
+        }
+        playbackTruth.retain(isLatest)
+        main.post {
+            if (!destroying && !stopping && isLatest()) {
+                localQueuePolicy.failed(preservesNative = true)
+                playbackTruth.publishCurrent(localPlayer::onTrackMetadata)
+                startEndWatcher()
+                val readers = sourceSurvival.loss().readers
+                if (readers.isNotEmpty()) publishLocalSource(localSourcePublication.readersReleased(readers))
+            }
+        }
+    }
+
+    private fun beginLocalSelection() {
+        localQueuePolicy.beginSelection()
+        localSourcePublication.selected()
+    }
+
+    private fun publishLocalSource(snapshot: LocalSourcePublication.Snapshot) {
+        sendBroadcast(Intent(ACTION_LOCAL_SOURCE_CHANGED).setPackage(packageName)
+            .putExtra(EXTRA_SOURCE_REVISION, snapshot.revision))
+    }
+
+    private fun publishNativeFailure(isLatest: () -> Boolean) {
+        main.post {
+            if (destroying || stopping || !isLatest()) return@post
+            leaveCaptureMirror()
+            localQueuePolicy.failed(preservesNative = false)
+            localPlayer.setPublishedPlaying(false)
+            localPlayer.setQueue(emptyList(), 0)
+            switchTo(localPlayer)
+            queueUris = mutableListOf()
+            queuePaths = mutableListOf()
+            queueTitles = emptyList()
+            localSourcePublication.failed(released = true)?.let(::publishLocalSource)
+        }
+    }
+
+    private fun releaseReaders(isLatest: () -> Boolean, micRequest: String? = null): Boolean {
+        val current = { !destroying && !stopping && isLatest() }
+        if (!current()) return false
+        val id = stopSequence.incrementAndGet()
+        val micStop = SourceStopRequest(id)
+        val captureStop = SourceStopRequest(id)
+        val releaseEpoch = sourceSurvival.epoch()
+        fun recordRelease(stop: SourceStopRequest, reader: LocalSourcePublication.Reader) {
+            if (!destroying && !stopping && sourceSurvival.readerStopped(releaseEpoch, reader, stop)) {
+                // A stale request may finish its stop after the newest invalid request rejected.
+                // Only a real newer source publication, not request supersession, retires this loss.
+                val loss = sourceSurvival.loss()
+                publishLocalSource(if (loss.native) {
+                    localSourcePublication.published(LocalSourcePublication.Source.NONE)
+                } else localSourcePublication.readersReleased(loss.readers))
+            }
+        }
+        val reply = object : ResultReceiver(main) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                val accepted = captureStop.complete(
+                    resultData?.getLong(CaptureService.EXTRA_STOP_REQUEST, -1) ?: -1,
+                    if (resultCode == 0) null else resultData?.getString(CaptureService.EXTRA_STOP_ERROR)
+                        ?: "Capture stop failed, stop capture and retry",
+                    resultData?.getBoolean(CaptureService.EXTRA_STOP_OWNED, false) == true,
+                )
+                if (accepted) recordRelease(captureStop, LocalSourcePublication.Reader.CAPTURE)
+            }
+        }
+        main.post {
+            if (!current()) {
+                micStop.complete(id, "Source request was superseded")
+                captureStop.complete(id, "Source request was superseded")
+                return@post
+            }
+            MicController.stopForLocal(id) { requestId, error, owned ->
+                if (micStop.complete(requestId, error, owned)) recordRelease(micStop, LocalSourcePublication.Reader.MIC)
+            }
+            startService(CaptureService.stopIntent(this)
+                .putExtra(CaptureService.EXTRA_STOP_REQUEST, id)
+                .putExtra(CaptureService.EXTRA_MIC_REQUEST, micRequest)
+                .putExtra(CaptureService.EXTRA_STOP_REPLY, reply))
+        }
+        val micError = micStop.await(4_000, current)
+        val captureError = captureStop.await(12_000, current)
+        val error = micError ?: captureError
+        if (error != null) {
+            reportLocal(error, isLatest)
+            finishSelection(isLatest)
+            return false
+        }
+        if (!current()) return false
+        val reset = CompletableFuture<Unit>()
+        main.post {
+            if (current()) leaveCaptureMirror()
+            reset.complete(Unit)
+        }
+        reset.get(4, TimeUnit.SECONDS)
+        return current()
+    }
+
+    private fun runLocalPlayRequest(
+        request: LocalDeckRequest.Play,
+        isLatest: () -> Boolean,
+    ) {
+        if (destroying || stopping || !isLatest()) return
+        val previous = openedLocalIndex.takeIf { openedLocalQueuePaths === request.queuePaths }
+        for (index in localTrackCandidates(request.queueUris.size, request.index, previous, request.fromEof)) {
+            if (destroying || stopping || !isLatest()) return
+            val staged = runCatching { stagedPath(index, request.queueUris, request.queuePaths) }
+                .onFailure { reportLocal("Skipped ${request.titles[index]}: ${it.message}", isLatest) }
+                .getOrNull() ?: continue
+            if (destroying || stopping || !isLatest()) return
+            val path = if (PhosphorNative.deckValidate(staged)) staged else {
+                val wav = phoneDecoded(staged, request.titles[index], isLatest)
+                if (destroying || stopping || !isLatest()) return
+                if (request.queueUris[index] != null) java.io.File(staged).delete()
+                if (wav != null || request.queueUris[index] != null) request.queuePaths[index] = wav
+                wav ?: continue
+            }
+            if (destroying || stopping || !isLatest()) return
+            val sameTarget = openedLocalPath == path && openedLocalQueuePaths === request.queuePaths &&
+                openedLocalIndex == index
+            if (sameTarget && request.positionMs != null) {
+                retireNativeWake()
+                if (!PhosphorNative.deckSeekMs(request.positionMs)) {
+                    closeOpenedLocal()
+                    reportLocal("Seek failed, retry this track", isLatest)
+                    publishNativeFailure(isLatest)
+                } else {
+                    val publishOpen = playbackTruth.opened(
+                        path, request.titles[index], isLatest, PhosphorNative.deckOpenIdentity(), newItem = false,
+                    )
+                    main.post {
+                        if (!destroying && !stopping && isLatest()) {
+                            if (!publishOpen()) return@post
+                            PhosphorNative.deckPublish(!localPlayer.playWhenReady)
+                            localPlayer.onNativeSeekCompleted()
+                            sourceSurvival.published()
+                            updatePlaybackWake()
+                            localQueuePolicy.published()
+                            startEndWatcher()
+                        }
+                    }
+                }
+                return
+            }
+            if (!releaseReaders(isLatest)) return
+            if (destroying || stopping || !isLatest()) return
+            openedLocalPath = null
+            openedLocalQueuePaths = null
+            openedLocalIndex = -1
+            retireNativeWake()
+            if (!PhosphorNative.deckOpen(path)) {
+                closeOpenedLocal()
+                reportLocal("Skipped ${request.titles[index]}: audio output could not open", isLatest)
+                publishNativeFailure(isLatest)
+                continue
+            }
+            openedLocalPath = path
+            openedLocalQueuePaths = request.queuePaths
+            openedLocalIndex = index
+            if (request.positionMs != null && request.positionMs > 0 && index == request.index) {
+                if (!PhosphorNative.deckSeekMs(request.positionMs)) {
+                    closeOpenedLocal()
+                    reportLocal("Seek failed, retry this track", isLatest)
+                    publishNativeFailure(isLatest)
+                    return
+                }
+            }
+            val publishOpen = playbackTruth.opened(
+                path, request.titles[index], isLatest, PhosphorNative.deckOpenIdentity(), newItem = true,
+            )
+            main.post {
+                if (destroying || stopping || !isLatest()) return@post
+                if (!publishOpen()) return@post
+                queueUris = request.queueUris
+                queuePaths = request.queuePaths
+                queueTitles = request.titles
+                localPlayer.setQueue(request.titles.map { PhosphorPlayer.QueueEntry("", it) }, index)
+                switchTo(localPlayer)
+                localPlayer.onTrackOpened(request.transportRevision)
+                if (localPlayer.playWhenReady) requestFocus()
+                PhosphorNative.deckPublish(!localPlayer.playWhenReady)
+                sourceSurvival.published()
+                updatePlaybackWake()
+                localQueuePolicy.published()
+                publishLocalSource(localSourcePublication.published(LocalSourcePublication.Source.LOCAL))
+                startEndWatcher()
+            }
+            if (destroying || stopping || !isLatest()) return
+            val next = if (index + 1 < request.queueUris.size) {
+                runCatching { stagedPath(index + 1, request.queueUris, request.queuePaths) }.getOrNull()
+                    ?.let { convertedAhead(it, index + 1, request, isLatest) ?: return }
+            } else null
+            request.queuePaths.indices.forEach { j ->
+                if (j != index && request.queuePaths[j] != next) request.queuePaths[j] = null
+            }
+            pruneStaged(setOfNotNull(path, next))
+            return
+        }
+        reportLocal("No playable entries remain, choose another file or folder", isLatest)
+        if (sourceSurvival.loss().native || sourceSurvival.loss().readers.isNotEmpty()) {
+            finishSelection(isLatest)
+            return
+        }
+        val previousIndex = openedLocalIndex
+        val previousQueue = openedLocalQueuePaths
+        playbackTruth.retain(isLatest)
+        main.post {
+            if (destroying || stopping || !isLatest()) return@post
+            if (previousQueue === request.queuePaths && previousIndex >= 0) {
+                val playing = localPlayer.playWhenReady && !request.fromEof
+                localPlayer.setQueue(request.titles.map { PhosphorPlayer.QueueEntry("", it) }, previousIndex)
+                localPlayer.setPublishedPlaying(playing)
+                localQueuePolicy.exhausted(request.fromEof)
+            } else {
+                localQueuePolicy.failed(preservesNative = previousQueue != null)
+            }
+            playbackTruth.publishCurrent(localPlayer::onTrackMetadata)
+            startEndWatcher()
+        }
     }
 
     // End-of-track watcher: drives auto-advance through the queue.
@@ -612,232 +1190,52 @@ class PlaybackService : MediaSessionService() {
         watching = true
         main.post(object : Runnable {
             override fun run() {
-                if (session?.player !== localPlayer || localPlayer.queueSize() == 0) {
+                if (destroying || stopping || session?.player !== localPlayer || localPlayer.queueSize() == 0) {
                     watching = false
                     return
                 }
+                updatePlaybackWake()
+                playbackTruth.poll(
+                    schedule = { task -> localDeckExecutor.execute {
+                        runCatching(task).onFailure { Log.w(TAG, "Local metadata unavailable", it) }
+                    } },
+                    onMain = { task -> main.post { if (!destroying && !stopping) task() } },
+                    readEvent = PhosphorNative::deckPollEvent,
+                    readMetadata = PhosphorNative::deckMetadata,
+                    readArtwork = PhosphorNative::deckCoverArt,
+                    publish = { if (session?.player === localPlayer) localPlayer.onTrackMetadata(it) },
+                    newItem = { if (session?.player === localPlayer) PhosphorNative.confirmLocalItem(it) },
+                    terminal = { result, isCurrent ->
+                        if (isCurrent() && session?.player === localPlayer) {
+                            val continueQueue = localQueuePolicy.mayAdvance() && localPlayer.playWhenReady &&
+                                result != PlaybackTruth.Terminal.OUTPUT_FAILED
+                            localPlayer.onNativeTerminal(result)
+                            updatePlaybackWake()
+                            if (result != PlaybackTruth.Terminal.ENDED) reportLocal(
+                                "Local audio stopped, check the audio route or choose a readable file and retry", isCurrent,
+                            )
+                            if (continueQueue) {
+                                advancingAtEnd = true
+                                try { localPlayer.advanceIfPossible() } finally { advancingAtEnd = false }
+                            }
+                        }
+                    },
+                )
                 val dur = localPlayer.currentDurationMs()
                 val pos = PhosphorNative.deckPositionMs()
-                if (localPlayer.playWhenReady && dur > 0 && pos >= dur - 350) {
-                    if (!localPlayer.advanceIfPossible()) {
-                        localPlayer.playWhenReady = false // end of queue: rest
+                if (localQueuePolicy.mayAdvance() && localPlayer.playWhenReady && dur > 0 && pos >= dur - 350) {
+                    advancingAtEnd = true
+                    try {
+                        // Only preselect a successor here. The final item must drain and
+                        // publish its native terminal state before stopping. Pausing it
+                        // early leaves output READY, so Play merely resumes the tail and
+                        // this watcher immediately pauses it again instead of replaying.
+                        localPlayer.advanceIfPossible()
+                    } finally {
+                        advancingAtEnd = false
                     }
                 }
                 main.postDelayed(this, 400)
-            }
-        })
-    }
-
-    private fun startRemote(host: String, port: Int, label: String) {
-        switchTo(remotePlayer)
-        remotePlayer.onConnecting(label)
-        requestFocus()
-        val endpoint = RemoteEndpoint(host, port, label)
-        remoteEndpoint = endpoint
-        configureRemoteNetwork(endpoint)
-    }
-
-    private fun stopRemote() {
-        remotePolling = false
-        remoteEndpoint = null
-        PhosphorNative.remoteDisconnect()
-        clearRemoteNetwork()
-        remotePlayer.reset()
-        switchTo(localPlayer)
-    }
-
-    private fun prefs() = getSharedPreferences("phosphor.prefs", MODE_PRIVATE)
-
-    /**
-     * Rust owns the bridge TcpStream, so Android cannot bind that socket directly.
-     * The honest fallback is a process default bind established before remoteConnect.
-     * It is cleared on every loss/stop/failure so unrelated future sockets never inherit
-     * a dead route. Auto removes the bind and returns routing to Android.
-     */
-    private fun configureRemoteNetwork(endpoint: RemoteEndpoint) {
-        PhosphorNative.remoteDisconnect()
-        clearRemoteNetwork()
-        remotePlayer.onConnecting(endpoint.label)
-        val mode = prefs().getInt("remote_network_mode", 0).coerceIn(0, 2)
-        if (mode == 0) {
-            connectRemoteNow(endpoint)
-            return
-        }
-        val canRequest = checkSelfPermission(android.Manifest.permission.ACCESS_NETWORK_STATE) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED &&
-            checkSelfPermission(android.Manifest.permission.CHANGE_NETWORK_STATE) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!canRequest) {
-            remotePlayer.onConnectFailed(
-                "network route permission missing — add ACCESS_NETWORK_STATE and CHANGE_NETWORK_STATE"
-            )
-            return
-        }
-        val transport = if (mode == 1) {
-            NetworkCapabilities.TRANSPORT_WIFI
-        } else {
-            NetworkCapabilities.TRANSPORT_CELLULAR
-        }
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (remoteNetworkCallback !== this || remoteEndpoint != endpoint) return
-                if (boundNetwork == network) return
-                PhosphorNative.remoteDisconnect()
-                if (boundNetwork != null) connectivityManager.bindProcessToNetwork(null)
-                val didBind = runCatching {
-                    connectivityManager.bindProcessToNetwork(network)
-                }.getOrDefault(false)
-                if (!didBind) {
-                    boundNetwork = null
-                    remotePlayer.onConnectionLost()
-                    return
-                }
-                boundNetwork = network
-                remotePlayer.onConnecting(endpoint.label)
-                connectRemoteNow(endpoint)
-            }
-
-            override fun onLost(network: Network) {
-                if (remoteNetworkCallback !== this || boundNetwork != network) return
-                PhosphorNative.remoteDisconnect()
-                if (boundNetwork != null) connectivityManager.bindProcessToNetwork(null)
-                boundNetwork = null
-                remoteGainApplied = false
-                remotePlayer.onConnectionLost()
-                // This request stays registered. Its next onAvailable owns reconnect.
-            }
-
-            override fun onUnavailable() {
-                if (remoteNetworkCallback !== this) return
-                PhosphorNative.remoteDisconnect()
-                if (boundNetwork != null) connectivityManager.bindProcessToNetwork(null)
-                boundNetwork = null
-                remotePlayer.onConnectFailed("requested network unavailable — choose auto or another route")
-            }
-        }
-        remoteNetworkCallback = callback
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addTransportType(transport)
-            .build()
-        runCatching { connectivityManager.requestNetwork(request, callback, main) }
-            .onFailure {
-                remoteNetworkCallback = null
-                if (boundNetwork != null) connectivityManager.bindProcessToNetwork(null)
-                remotePlayer.onConnectFailed("network request failed — ${it.message ?: "check route permission"}")
-            }
-    }
-
-    private fun connectRemoteNow(endpoint: RemoteEndpoint) {
-        // Latency is policy, not session state: apply before every fresh link.
-        PhosphorNative.remoteSetLatencyMode(
-            prefs().getInt("remote_latency_mode", 2).coerceIn(0, 2)
-        )
-        remoteGainApplied = false
-        // v2 connect is non-blocking: rust owns timeout/watchdog/backoff; the
-        // service owns route selection and the status pump.
-        if (!PhosphorNative.remoteConnect(endpoint.host, endpoint.port, true, false)) {
-            remoteEndpoint = null
-            clearRemoteNetwork()
-            remotePlayer.onConnectFailed("couldn't start the bridge link")
-            return
-        }
-        startRemotePoll()
-    }
-
-    private fun clearRemoteNetwork() {
-        remoteNetworkCallback?.let { callback ->
-            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
-        }
-        remoteNetworkCallback = null
-        if (boundNetwork != null) connectivityManager.bindProcessToNetwork(null)
-        boundNetwork = null
-    }
-
-    // 1 Hz status+metadata pump. Rust exposes generation counters so quiet ticks cost
-    // one JNI read; state transitions drive the player face; art rides art_id changes.
-    private var lastMetaGen = -1
-    private var lastArtGen = -1
-    private var failingSinceMs = 0L
-    private fun startRemotePoll() {
-        if (remotePolling) return
-        remotePolling = true
-        lastMetaGen = -1; lastArtGen = -1
-        failingSinceMs = 0L
-        main.post(object : Runnable {
-            override fun run() {
-                if (!remotePolling || session?.player !== remotePlayer) {
-                    remotePolling = false
-                    return
-                }
-                val status = runCatching { JSONObject(PhosphorNative.remoteStatus()) }.getOrNull()
-                if (status != null) {
-                    when (status.optString("state")) {
-                        "streaming" -> {
-                            failingSinceMs = 0L
-                            remotePlayer.onConnected()
-                            if (!remoteGainApplied) {
-                                val p = prefs()
-                                PhosphorNative.remoteScopeCtl(
-                                    "gain",
-                                    if (p.getBoolean("auto_gain", false)) "auto"
-                                    else String.format(
-                                        java.util.Locale.US, "%.2f", p.getFloat("gain", 1f)
-                                    ),
-                                )
-                                remoteGainApplied = true
-                            }
-                        }
-                        "stalled", "reconnecting", "connecting" -> {
-                            // Give-up policy: 60 s of not-streaming → surface failure.
-                            val now = System.currentTimeMillis()
-                            if (failingSinceMs == 0L) failingSinceMs = now
-                            if (now - failingSinceMs > 60_000) {
-                                remotePolling = false
-                                PhosphorNative.remoteDisconnect()
-                                remoteEndpoint = null
-                                clearRemoteNetwork()
-                                remotePlayer.onConnectFailed(
-                                    status.optJSONObject("last_error")?.optString("error")
-                                        ?: "bridge unreachable"
-                                )
-                                return
-                            }
-                            remotePlayer.onConnectionLost()
-                        }
-                        "failed" -> {
-                            remotePolling = false
-                            remoteEndpoint = null
-                            clearRemoteNetwork()
-                            remotePlayer.onConnectFailed(
-                                status.optJSONObject("last_error")?.let {
-                                    it.optString("error") + " — " + it.optString("fix")
-                                } ?: "bridge failed"
-                            )
-                            return
-                        }
-                    }
-                    val mg = status.optInt("meta_gen")
-                    if (mg != lastMetaGen) {
-                        lastMetaGen = mg
-                        runCatching { JSONObject(PhosphorNative.remoteMetadata()) }
-                            .getOrNull()?.let { metadata ->
-                                // The desired id lives on M. RemotePlayer clears the old
-                                // bytes before returning the new content-addressed request.
-                                remotePlayer.onMeta(metadata)?.let {
-                                    PhosphorNative.remoteRequestArt(it)
-                                }
-                            }
-                    }
-                    val ag = status.optInt("art_gen")
-                    if (ag != lastArtGen) {
-                        lastArtGen = ag
-                        // status.art_id identifies the R reply, not the desired M art.
-                        // RemotePlayer rejects it if a newer track already owns the session.
-                        remotePlayer.onArt(status.optString("art_id"), PhosphorNative.remoteArt())
-                    }
-                }
-                main.postDelayed(this, 1000)
             }
         })
     }
@@ -858,45 +1256,110 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+        session.takeUnless { stopping || destroying }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // MediaSessionService's default can pause external capture or stop paused linger.
+        BackgroundLifecycle.removeTask(this, taskRevision)
+    }
+
+    private fun taskRemoved(keep: Boolean) {
+        if (stopping || destroying) return
+        if (keep) {
+            localSourcePublication.selected()
+            localDeckRequests.enqueue(LocalDeckRequest.Retain)
+        } else {
+            beginShutdown(stopReaders = true)
+        }
+    }
+
+    private fun beginShutdown(stopReaders: Boolean) {
+        if (stopping) return
+        stopping = true
+        sourceWake.destroy()
+        val completion = CompletableFuture<String?>()
+        retirement.add(this, completion)
+        focusResume.cancel()
+        if (stopReaders ||
+            (session?.player === localPlayer && localPlayer.queueSize() > 0)) {
+            localSourcePublication.published(LocalSourcePublication.Source.NONE)
+        } else {
+            localSourcePublication.selected()
+        }
+        val readers = if (stopReaders) {
+            val mic = CompletableFuture<String?>()
+            MicController.stopForLocal(stopSequence.incrementAndGet()) { _, error, _ -> mic.complete(error) }
+            listOf(mic, CaptureService.stopExisting())
+        } else emptyList()
+        localPlayer.recordTransportIntent(false)
+        // One terminal request supersedes pending opens. Destruction must not replace it.
+        localDeckRequests.enqueue(LocalDeckRequest.Shutdown(readers, completion))
+        localDeckExecutor.shutdown()
+        leaveCaptureMirror()
+        localPlayer.setPublishedPlaying(false)
+        releaseFaces()
+    }
+
+    private fun releaseFaces() {
+        if (facesReleased) return
+        facesReleased = true
+        localPlayer.onSwitchTrack = null
+        localPlayer.onSeek = null
+        localPlayer.onStopRequested = null
+        session?.release()
+        session = null
+        localPlayer.release()
+        capturePlayer.release()
+    }
 
     override fun onDestroy() {
-        leaveCaptureMirror()
-        remotePolling = false
-        remoteEndpoint = null
-        clearRemoteNetwork()
+        beginShutdown(stopReaders = false)
+        destroying = true
+        sourceWake.destroy()
+        captureArtThread.quitSafely()
+        if (owner === this) owner = null
         unregisterReceiver(noisyReceiver)
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        session?.release()
-        localPlayer.release()
-        remotePlayer.release()
-        capturePlayer.release()
-        session = null
-        PhosphorNative.remoteDisconnect()
-        PhosphorNative.deckClose()
-        pruneStaged() // exit leaves no transient audio behind
         super.onDestroy()
     }
 
     companion object {
+        private var owner: PlaybackService? = null
+        internal fun hasLiveWakeSource(): Boolean = owner?.sourceWake?.live == true
+        private val retirement = SourceRetirement()
+        internal fun ownsLocal(): Boolean = owner?.let {
+            !it.stopping && !it.destroying && !it.sourceSurvival.loss().native &&
+                it.session?.player === it.localPlayer && it.localPlayer.queueSize() > 0
+        } == true
+        internal fun removeTask(keep: Boolean) { owner?.taskRemoved(keep) }
+        internal fun captureStopped(captureOwnerId: Long) {
+            owner?.takeIf { !it.stopping && !it.destroying && it.captureOwner.accepts(captureOwnerId) }?.endCaptureMirror()
+        }
+        private val SOURCE_ACTIONS = setOf(
+            ACTION_CAPTURE_STARTED, ACTION_RELEASE_LOCAL,
+            ACTION_OPEN_TREE, ACTION_OPEN_DOCUMENT,
+        )
+        internal val localSourcePublication = LocalSourcePublication()
+        const val ACTION_LOCAL_SOURCE_CHANGED = "dev.phosphor.mobil3.LOCAL_SOURCE_CHANGED"
+        const val EXTRA_SOURCE_REVISION = "source_revision"
+        private const val TAG = "PhosphorPlayback"
         const val EXTRA_OPEN = "open"
-        const val ACTION_OPEN_QUEUE = "dev.phosphor.mobil3.OPEN_QUEUE"
-        const val EXTRA_QUEUE_URIS = "queue_uris"
-        const val EXTRA_QUEUE_TITLES = "queue_titles"
+        const val ACTION_OPEN_TREE = "dev.phosphor.mobil3.OPEN_TREE"
+        const val EXTRA_TREE_URI = "tree_uri"
+        const val ACTION_OPEN_DOCUMENT = "dev.phosphor.mobil3.OPEN_DOCUMENT"
+        const val EXTRA_DOCUMENT_URI = "document_uri"
         const val EXTRA_QUEUE_START = "queue_start"
-        const val ACTION_REMOTE_CONNECT = "dev.phosphor.mobil3.REMOTE_CONNECT"
-        const val ACTION_REMOTE_DISCONNECT = "dev.phosphor.mobil3.REMOTE_DISCONNECT"
-        const val ACTION_REMOTE_POLICY_CHANGED = "dev.phosphor.mobil3.REMOTE_POLICY_CHANGED"
+        const val ACTION_RELEASE_LOCAL = "dev.phosphor.mobil3.RELEASE_LOCAL"
+        const val ACTION_OPEN_CAPTURE_SOURCE = "dev.phosphor.mobil3.OPEN_CAPTURE_SOURCE"
+        const val EXTRA_RELEASE_REPLY = "release_reply"
         const val ACTION_CAPTURE_STARTED = "dev.phosphor.mobil3.CAPTURE_STARTED"
         const val ACTION_CAPTURE_STOPPED = "dev.phosphor.mobil3.CAPTURE_STOPPED"
         const val ACTION_CAPTURE_ACCESS_CHANGED =
             "dev.phosphor.mobil3.CAPTURE_ACCESS_CHANGED"
         const val EXTRA_CAPTURE_ACCESS_GRANTED = "capture_access_granted"
-        const val EXTRA_HOST = "host"
-        const val EXTRA_PORT = "port"
-        const val EXTRA_LABEL = "label"
         private const val MAX_ART_EDGE = 1024
-        private val ACTIVE_PLATFORM_STATES = setOf(
+        internal val ACTIVE_PLATFORM_STATES = setOf(
             PlatformPlaybackState.STATE_PLAYING,
             PlatformPlaybackState.STATE_BUFFERING,
             PlatformPlaybackState.STATE_CONNECTING,
@@ -913,7 +1376,10 @@ class PlaybackService : MediaSessionService() {
  * A Media3 face for the selected phone-local Android media session. It owns no audio and
  * no MediaSession: PlaybackService temporarily installs it into Phosphor's single session.
  */
-private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(looper) {
+@androidx.annotation.OptIn(UnstableApi::class)
+internal class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(looper) {
+    override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
+
     var playPauseRouter: ((Boolean) -> Unit)? = null
     var nextRouter: (() -> Unit)? = null
     var previousRouter: (() -> Unit)? = null
@@ -941,12 +1407,7 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
                 Player.COMMAND_RELEASE,
             )
             .apply {
-                if (supports(
-                        PlatformPlaybackState.ACTION_PLAY,
-                        PlatformPlaybackState.ACTION_PAUSE,
-                        PlatformPlaybackState.ACTION_PLAY_PAUSE,
-                    )
-                ) add(Player.COMMAND_PLAY_PAUSE)
+                if (active && CaptureMirrorPolicy.canPlayPause(platformState, actions)) add(Player.COMMAND_PLAY_PAUSE)
                 if (supports(PlatformPlaybackState.ACTION_SKIP_TO_NEXT)) {
                     addAll(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                 }
@@ -956,7 +1417,7 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
                         Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                     )
                 }
-                if (supports(PlatformPlaybackState.ACTION_SEEK_TO)) {
+                if (seekable()) {
                     addAll(
                         Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
                         Player.COMMAND_SEEK_BACK,
@@ -969,7 +1430,7 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
             PlatformPlaybackState.STATE_BUFFERING,
             PlatformPlaybackState.STATE_CONNECTING -> Player.STATE_BUFFERING
             PlatformPlaybackState.STATE_ERROR -> Player.STATE_IDLE
-            PlatformPlaybackState.STATE_NONE -> if (active) Player.STATE_READY else Player.STATE_IDLE
+            PlatformPlaybackState.STATE_NONE -> Player.STATE_IDLE
             else -> Player.STATE_READY
         }
         val builder = State.Builder()
@@ -982,8 +1443,9 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
             builder.setCurrentMediaItemIndex(1)
             if (positionMs != C.TIME_UNSET) {
                 builder.setContentPositionMs {
-                    if (playing) {
-                        positionMs + (SystemClock.elapsedRealtime() - positionUpdateElapsedMs)
+                    if (platformState == PlatformPlaybackState.STATE_PLAYING) {
+                        val position = positionMs + (SystemClock.elapsedRealtime() - positionUpdateElapsedMs).coerceAtLeast(0)
+                        if (durationMs > 0) position.coerceAtMost(durationMs) else position
                     } else positionMs
                 }
             }
@@ -992,7 +1454,9 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
     }
 
     private fun supports(vararg candidates: Long): Boolean =
-        candidates.any { actions and it != 0L }
+        active && candidates.any { CaptureMirrorPolicy.supports(platformState, actions, it) }
+
+    private fun seekable(): Boolean = active && CaptureMirrorPolicy.seekable(platformState, actions, durationMs)
 
     private fun ghost(id: String): MediaItemData =
         MediaItemData.Builder(id)
@@ -1022,7 +1486,7 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
                     .build()
             )
             .setDurationUs(if (durationMs == C.TIME_UNSET) C.TIME_UNSET else durationMs * 1000)
-            .setIsSeekable(supports(PlatformPlaybackState.ACTION_SEEK_TO))
+            .setIsSeekable(seekable())
             .build()
     }
 
@@ -1060,11 +1524,11 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
         durationMs: Long,
         artwork: ByteArray?,
     ) {
-        this.title = title
-        this.artist = artist
-        this.album = album
+        this.title = title?.ifBlank { null }
+        this.artist = artist?.ifBlank { null }
+        this.album = album?.ifBlank { null }
         this.sourcePackage = sourcePackage
-        this.durationMs = durationMs
+        this.durationMs = durationMs.takeIf { it in 1..(Long.MAX_VALUE / 1000) } ?: C.TIME_UNSET
         artworkBytes = artwork
         invalidateState()
     }
@@ -1081,18 +1545,19 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
         positionUpdateElapsedMs: Long,
     ) {
         platformState = state
-        this.actions = actions
-        playing = state == PlatformPlaybackState.STATE_PLAYING
+        this.actions = if (CaptureMirrorPolicy.available(state)) actions else 0L
+        playing = CaptureMirrorPolicy.playing(state)
+        AcceptanceTrace.record("capture_mirror") { "state=$state playing=$playing actions=${this.actions}" }
         this.positionMs = positionMs
         this.positionUpdateElapsedMs = positionUpdateElapsedMs
         invalidateState()
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-        if (playWhenReady != playing) {
-            playPauseRouter?.invoke(playWhenReady)
-            playing = playWhenReady
-            invalidateState()
+        if (active) {
+            CaptureMirrorPolicy.routePlayPause(platformState, actions, playWhenReady) {
+                playPauseRouter?.invoke(it)
+            }
         }
         return Futures.immediateVoidFuture()
     }
@@ -1103,13 +1568,13 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
         seekCommand: Int,
     ): ListenableFuture<*> {
         when (seekCommand) {
-            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> nextRouter?.invoke()
+            Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ->
+                if (supports(PlatformPlaybackState.ACTION_SKIP_TO_NEXT)) nextRouter?.invoke()
             Player.COMMAND_SEEK_TO_PREVIOUS,
-            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> previousRouter?.invoke()
-            else -> if (supports(PlatformPlaybackState.ACTION_SEEK_TO)) {
-                seekRouter?.invoke(positionMs)
-                this.positionMs = positionMs
-                positionUpdateElapsedMs = SystemClock.elapsedRealtime()
+            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ->
+                if (supports(PlatformPlaybackState.ACTION_SKIP_TO_PREVIOUS)) previousRouter?.invoke()
+            else -> if (seekable()) {
+                seekRouter?.invoke(positionMs.coerceIn(0L, durationMs))
             }
         }
         invalidateState()
@@ -1118,8 +1583,6 @@ private class CaptureMirrorPlayer(looper: android.os.Looper) : SimpleBasePlayer(
 
     override fun handleStop(): ListenableFuture<*> {
         if (playing) playPauseRouter?.invoke(false)
-        playing = false
-        invalidateState()
         return Futures.immediateVoidFuture()
     }
 }

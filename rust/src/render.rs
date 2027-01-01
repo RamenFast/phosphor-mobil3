@@ -6,9 +6,9 @@
 //! Android invalidates the window the moment the callback returns. The GpuRenderer and
 //! its decay textures survive across surface loss (the beam remembers backgrounding).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::OnceLock;
 
 use ndk::native_window::NativeWindow;
 use phosphor_dsp::{Computer, Mode};
@@ -31,6 +31,9 @@ pub enum Cmd {
     Paused(bool),
     SetMode(u8),
     SetBeamColor(u8),
+    /// The colour die's roll: the beam fades from what is on the glass to this preset over one
+    /// cycle leg, as a custom light moves between its colours. A hand pick stays SetBeamColor.
+    FadeBeamColor(u8),
     /// -1 = unlimited (Immediate present, may exceed the panel), 0 = panel vsync (Fifo),
     /// N > 0 = cap to N fps (Immediate present + frame limiter; N above the panel rate is
     /// honored — it just tears past the display's refresh).
@@ -38,35 +41,23 @@ pub enum Cmd {
     /// DSP reconstruction multiplier. Input stays 48 kHz; 1/2/4 reconstruct at
     /// 48/96/192 kHz while preserving one decay/deposit per displayed frame.
     SetOversample(u8),
-    /// Deflection gain (the figure swelling under a thumb). Clamped 0.1..6.
+    /// Manual deflection gain (the figure swelling under a thumb). Clamped 0.1..25.
     SetGain(f32),
     /// Desktop-parity autosize. Manual SetGain always disarms it.
     SetGainAuto(bool),
+    NewLocalItem(u64),
     /// Phosphor persistence 0..0.98 (glow / trail length).
     SetGlow(f32),
-    /// Orbit the 3D camera by deltas (radians). 2D modes ignore it silently.
-    OrbitBy(f32, f32),
-    /// Dolly the 3D camera by a delta (positive = pull back). Clamped 1.6..8.
-    DollyBy(f32),
     /// Remove-animations accessibility: hard cuts instead of envelopes.
     SetReducedMotion(bool),
     /// Beam focus in px (the desktop slider, 0.3..3.0) — smaller = sharper.
     SetFocus(f32),
     /// Beam brightness budget (the desktop "Beam" slider, 1.0..30.0).
     SetBeamEnergy(f32),
-    /// Bottom-overscroll beam bloom, normalized 0..1. This scales segment deposit energy;
-    /// the renderer's real P7 flash/glow textures own the visible release tail.
-    SetBloomPull(f32),
     /// View rotation in quadrants (0..3, CCW screen-relative). UI-PLACEMENT-LOCKED
     /// mode pins the Activity and rotates the BEAM to gravity instead — the chrome
-    /// physically cannot move. DSP path only; remote geometry keeps its own frame.
+    /// physically cannot move.
     SetViewRotation(u8),
-    /// Geometry FX stage (0 off · 1 kaleido · 2 spin · 3 tunnel · 4 pulse). Applies to
-    /// locally computed beams only, BEFORE SetViewRotation's quarter-turn remap. NEVER
-    /// mirrored to the desktop — these are phone-local tags the protocol doesn't know.
-    SetGeomFx(u8),
-    /// Geometry FX depth 0..1.
-    SetGeomAmount(f32),
     /// Graticule on/off (desktop grid_enabled).
     SetGrid(bool),
     /// Custom beam light: 1–3 color slots + grid color. count==0 returns to presets.
@@ -82,16 +73,12 @@ pub enum Cmd {
     },
     /// A track boundary passed (Kotlin's metadata listener) — advance a per-track cycle.
     CycleAdvance,
-    /// Remote geometry mode: draw the desktop's decimated beam, bypassing the DSP.
-    GeometryActive(bool),
-    /// One desktop tap frame (normalized 0..1 points in trace space).
-    GeometryFrame(GeomFrame),
-}
-
-pub struct GeomFrame {
-    pub points: Vec<[f32; 2]>,
-    pub aspect: f32,
-    pub intensity: f32,
+    /// HDR beam: draw into the float surface when the driver offers it, and lift the beam
+    /// to `boost` times SDR white (1.0..8.0). Off is the sRGB surface, unchanged.
+    SetHdr {
+        on: bool,
+        boost: f32,
+    },
 }
 
 pub const MODE_COUNT: u8 = 11;
@@ -100,15 +87,12 @@ fn mode_from_index(i: u8) -> Mode {
     match i % MODE_COUNT {
         0 => Mode::Xy,
         1 => Mode::Xy45,
-        2 => Mode::XySwirl,
-        3 => Mode::XyDots,
-        4 => Mode::XyzTakens,
-        5 => Mode::Helix,
         6 => Mode::Waveform,
         7 => Mode::Ring,
         8 => Mode::Spectrum,
-        9 => Mode::SpectrumRadial,
-        _ => Mode::Tunnel,
+        // Engine indices 2-5, 9 and 10 (swirl, dots, attractor, helix, radial, tunnel)
+        // are not shipped; a stale index draws the goniometer.
+        _ => Mode::Xy45,
     }
 }
 
@@ -125,6 +109,44 @@ pub static BEAM_RGB: AtomicU32 = AtomicU32::new(0x6bff8c);
 /// Nerd-HUD stats: measured fps ×10, and segments drawn in the last frame.
 pub static FPS_X10: AtomicU32 = AtomicU32::new(0);
 pub static SEGS_LAST: AtomicU32 = AtomicU32::new(0);
+/// The zoom dial's level: the loudest frame energy since the dial last read it.
+pub(crate) static DIAL_LEVEL: crate::engine::LevelHold = crate::engine::LevelHold::new();
+/// The bar's level: the same measure, held apart, so the bar hears every frame whether
+/// or not the dial is up.
+pub(crate) static BAR_LEVEL: crate::engine::LevelHold = crate::engine::LevelHold::new();
+/// The furthest the sound went along left, right, sum and difference since the last read.
+/// The scope's border reads it (engine::stereo_reach).
+pub(crate) static REACH: [crate::engine::LevelHold; 4] =
+    [const { crate::engine::LevelHold::new() }; 4];
+/// What the surface does about HDR, one of `crate::hdr::STATE_*`.
+pub static HDR_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(crate::hdr::STATE_UNKNOWN);
+
+pub(crate) static RAW_STEREO: std::sync::Mutex<crate::engine::StereoWindow> =
+    std::sync::Mutex::new(crate::engine::StereoWindow::new());
+
+fn meter_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+pub(crate) fn with_stereo_window<T>(
+    work: impl FnOnce(&mut phosphor_audio::SampleRing, &mut crate::engine::StereoWindow) -> T,
+) -> T {
+    crate::engine::with_stereo_window(crate::deck::scope_ring(), &RAW_STEREO, work)
+}
+
+pub(crate) fn take_stereo_stats() -> serde_json::Value {
+    RAW_STEREO
+        .lock()
+        .unwrap()
+        .take(meter_ms())
+        .map(crate::engine::StereoPeak::json)
+        .unwrap_or(serde_json::Value::Null)
+}
 
 fn pack_rgb(c: [f32; 3]) -> u32 {
     let ch = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u32;
@@ -160,6 +182,8 @@ struct Active {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     present_caps: Vec<wgpu::PresentMode>,
+    // Every format the driver offers for this surface: the HDR switch picks from it.
+    formats: Vec<wgpu::TextureFormat>,
     // Held so the ANativeWindow outlives the wgpu Surface built on it. Field order is
     // drop order: Surface first, then the window ref.
     _window: SendWindow,
@@ -187,11 +211,21 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// A perceptual lift of NEW beam energy. Keeping this upstream of `GpuRenderer::advance`
-/// is the important part: both P7 layers receive the bloom (flash keep 0.50, glow coupled
-/// at 0.85 with persistence-dependent decay) and therefore remember the pull physically.
-fn bloom_energy_multiplier(pull: f32) -> f32 {
-    1.0 + 1.8 * pull.clamp(0.0, 1.0).powf(0.82)
+/// One theme part of the way to another, every colour of it (`s` 0..1).
+fn fade_theme(a: phosphor_beam::Theme, b: phosphor_beam::Theme, s: f32) -> phosphor_beam::Theme {
+    let mix = |x: [f32; 3], y: [f32; 3]| {
+        [
+            x[0] + (y[0] - x[0]) * s,
+            x[1] + (y[1] - x[1]) * s,
+            x[2] + (y[2] - x[2]) * s,
+        ]
+    };
+    phosphor_beam::Theme {
+        beam_color: mix(a.beam_color, b.beam_color),
+        flash_color: mix(a.flash_color, b.flash_color),
+        grid_color: mix(a.grid_color, b.grid_color),
+        background_color: mix(a.background_color, b.background_color),
+    }
 }
 
 /// Fifo for panel-vsync (target 0). Anything else wants Immediate (uncapped or
@@ -218,7 +252,10 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
     let mut computer = Computer::new();
     crate::engine::set_reconstruction_rate(&mut computer, 1);
     computer.mode = Mode::Xy;
-    let mut manual_gain = defaults.gain.clamp(0.1, 7.0);
+    let mut manual_gain = defaults.gain.clamp(
+        crate::engine::MANUAL_GAIN_MIN,
+        crate::engine::MANUAL_GAIN_MAX,
+    );
     computer.gain = manual_gain;
     let mut auto_gain = crate::engine::AutoGain::new(manual_gain);
     let mut fps_frames: u32 = 0;
@@ -227,24 +264,22 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
     let mut target_fps: i32 = 0; // 0 = panel vsync
     let mut oversample: u32 = 1; // DSP reconstruction multiplier (48/96/192 kHz)
     let mut view_rotation: u32 = 0; // quadrants; beam-to-gravity in UI-locked mode
-    // Geometry FX state is loop-local (like view_rotation/oversample): the idle loop
-    // drains commands before the first surface, so pre-surface restoreTuning is safe
-    // without joining the renderer-creation mirror block below.
-    let mut geom_fx: u8 = 0;
-    let mut geom_amount: f32 = 0.6;
-    let mut geom_phase: f32 = 0.0;
-    let mut geom_env: f32 = 0.0;
-    let mut geom_last = std::time::Instant::now();
-    // Settings can arrive BEFORE the first surface (restoreTuning at app boot) — mirror
-    // them so renderer creation applies the persisted truth, not defaults (Ben's field
-    // receipt: grid pref needed a manual re-toggle after every install).
+    // Settings can arrive before the first surface. Mirror them so renderer creation uses
+    // persisted values instead of reverting to defaults.
     let mut grid_on = true;
     let mut glow_persistence = defaults.persistence;
     let mut focus_px = defaults.beam_focus;
+    let mut display_density = 1.0_f32;
+    // The short side of the largest surface seen: the whole screen. A smaller window is
+    // drawn as that picture made small (engine::window_scale).
+    let mut full_short = 0.0_f32;
     let mut last_present = std::time::Instant::now();
 
-    // Camera mirror (Computer's camera is crate-private; set_camera takes absolutes).
-    let (mut cam_yaw, mut cam_pitch, mut cam_dolly) = (0.55_f64, 0.35_f64, 3.0_f64);
+    // HDR beam. The composite pipeline is built for one surface format, so the renderer
+    // is rebuilt when the format changes; `renderer_format` is the one it was built for.
+    let mut hdr_on = false;
+    let mut hdr_boost = crate::hdr::BOOST_MIN;
+    let mut renderer_format: Option<wgpu::TextureFormat> = None;
 
     // Motion envelopes.
     let mut reduced_motion = false;
@@ -252,11 +287,6 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
     let mut flip: Option<Flip> = None;
     let mut silent_since: Option<std::time::Instant> = None;
     let mut rest_phase: f32 = 0.0;
-    let mut bloom_pull: f32 = 0.0;
-
-    // Remote geometry (bridge visualizer mode): latest frame wins, decay keeps ticking.
-    let mut geometry_active = false;
-    let mut geom_frame: Option<GeomFrame> = None;
 
     // Custom light + cycle: colors lerp slot→slot over `cycle_secs` per leg (timer mode)
     // or advance one leg per track boundary (per-track mode; exempt from the guard).
@@ -267,6 +297,9 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
     let mut cycle_per_track = false;
     let mut cycle_t0 = std::time::Instant::now();
     let mut cycle_leg: usize = 0;
+    // The colour die's preset fades in from what was last drawn (`shown`) over one leg.
+    let mut shown: phosphor_beam::Theme = phosphor_beam::THEME_PRESETS[0].1;
+    let mut preset_fade: Option<(phosphor_beam::Theme, std::time::Instant)> = None;
 
     loop {
         // Idle (no surface, or paused): block on the channel. Active: drain ALL pending
@@ -299,42 +332,46 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                     // Drop any previous surface first — two swapchains on one
                     // ANativeWindow is a Vulkan conflict.
                     active = None;
-                    match bring_up(&mut gpu, window, width, height, target_fps) {
+                    match bring_up(&mut gpu, window, width, height, target_fps, hdr_on) {
                         Ok(a) => {
                             let g = gpu.as_ref().unwrap();
-                            match renderer.as_mut() {
-                                Some(r) => {
+                            display_density = density;
+                            if renderer.is_some() && renderer_format == Some(a.config.format) {
+                                // Same format: the renderer and its decay survive.
+                                if let Some(r) = renderer.as_mut() {
                                     if let Err(e) = r.resize(width, height) {
                                         log::error!("renderer resize: {e}");
                                     }
                                 }
-                                None => match phosphor_render_gpu::GpuRenderer::new_for_surface(
-                                    &g.adapter,
-                                    g.device.clone(),
-                                    g.queue.clone(),
+                            } else {
+                                let cold = renderer.is_none();
+                                // Persisted truth, not defaults: these commands may have
+                                // arrived before the first surface.
+                                renderer = make_renderer(
+                                    g,
                                     width,
                                     height,
-                                    2,
                                     a.config.format,
-                                ) {
-                                    Ok(mut r) => {
-                                        // Persisted truth, not defaults: these commands
-                                        // may have arrived before the first surface.
-                                        r.beam_focus = focus_px;
-                                        r.persistence = glow_persistence;
-                                        r.grid_enabled = grid_on;
-                                        r.display_scale = density;
-                                        r.theme = phosphor_beam::THEME_PRESETS
-                                            [beam_color % phosphor_beam::THEME_PRESETS.len()].1;
-                                        renderer = Some(r);
-                                        // Cold start: the cathode warms.
-                                        if !reduced_motion {
-                                            warmup = Some(std::time::Instant::now());
-                                        }
-                                    }
-                                    Err(e) => log::error!("GpuRenderer::new_for_surface: {e}"),
-                                },
+                                    &Look {
+                                        focus: focus_px,
+                                        persistence: glow_persistence,
+                                        grid: grid_on,
+                                        density: display_density,
+                                        theme: phosphor_beam::THEME_PRESETS
+                                            [beam_color % phosphor_beam::THEME_PRESETS.len()]
+                                        .1,
+                                    },
+                                );
+                                renderer_format = renderer.as_ref().map(|_| a.config.format);
+                                // Cold start: the cathode warms.
+                                if cold && renderer.is_some() && !reduced_motion {
+                                    warmup = Some(std::time::Instant::now());
+                                }
                             }
+                            HDR_STATE.store(
+                                crate::hdr::state(&a.formats, a.config.format),
+                                Ordering::Relaxed,
+                            );
                             active = Some(a);
                             log::info!("surface up {width}x{height} density {density}");
                         }
@@ -378,10 +415,23 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                 }
                 Cmd::SetBeamColor(i) => {
                     beam_color = (i as usize) % phosphor_beam::THEME_PRESETS.len();
+                    preset_fade = None;
                     if let Some(r) = renderer.as_mut() {
                         r.theme = phosphor_beam::THEME_PRESETS[beam_color].1;
                     }
                     log::info!("beam color: {}", phosphor_beam::THEME_PRESETS[beam_color].0);
+                }
+                Cmd::FadeBeamColor(i) => {
+                    beam_color = (i as usize) % phosphor_beam::THEME_PRESETS.len();
+                    preset_fade = if reduced_motion {
+                        None
+                    } else {
+                        Some((shown, std::time::Instant::now()))
+                    };
+                    log::info!(
+                        "beam color, fading: {}",
+                        phosphor_beam::THEME_PRESETS[beam_color].0
+                    );
                 }
                 Cmd::SetTargetFps(fps) => {
                     if fps != target_fps {
@@ -397,19 +447,16 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                     oversample = crate::engine::set_reconstruction_rate(&mut computer, n as u32);
                     log::info!("beam oversample: {oversample}x");
                 }
-                Cmd::SetGeomFx(k) => {
-                    geom_fx = k.min(4);
-                    log::info!("geom fx: {geom_fx}");
-                }
-                Cmd::SetGeomAmount(v) => geom_amount = v.clamp(0.0, 1.0),
                 Cmd::SetViewRotation(q) => {
                     view_rotation = (q % 4) as u32;
                     log::info!("view rotation: {}°", view_rotation * 90);
                 }
                 Cmd::SetGain(g) => {
-                    // Manual range is 0.1..7 (Ben's ask — one past the desktop's 6);
-                    // AUTO-GAIN still lands inside the desktop-verbatim 0.1..6 law.
-                    manual_gain = g.clamp(0.1, 7.0);
+                    // Manual gain reaches 25. Automatic gain stays within the desktop 0.1..6 range.
+                    manual_gain = g.clamp(
+                        crate::engine::MANUAL_GAIN_MIN,
+                        crate::engine::MANUAL_GAIN_MAX,
+                    );
                     computer.gain = auto_gain.set_manual(manual_gain);
                     GAIN_AUTO.store(false, Ordering::Relaxed);
                     GAIN_MILLI.store((computer.gain * 1000.0) as u32, Ordering::Relaxed);
@@ -420,12 +467,12 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                     GAIN_MILLI.store((computer.gain * 1000.0) as u32, Ordering::Relaxed);
                     log::info!("auto gain: {on}");
                 }
+                Cmd::NewLocalItem(id) => {
+                    crate::deck::with_published_open(id, || auto_gain.new_local_item(id, id));
+                }
                 Cmd::SetBeamEnergy(e) => {
                     // Desktop parity: the "Beam" slider, 1.0..30.0.
                     computer.beam_energy = e.clamp(1.0, 30.0);
-                }
-                Cmd::SetBloomPull(pull) => {
-                    bloom_pull = pull.clamp(0.0, 1.0);
                 }
                 Cmd::SetGrid(on) => {
                     grid_on = on;
@@ -438,15 +485,6 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                     if let Some(r) = renderer.as_mut() {
                         r.persistence = glow_persistence;
                     }
-                }
-                Cmd::OrbitBy(dy, dp) => {
-                    cam_yaw += dy as f64;
-                    cam_pitch = (cam_pitch + dp as f64).clamp(-1.45, 1.45);
-                    computer.set_camera(Some(cam_yaw), Some(cam_pitch), None);
-                }
-                Cmd::DollyBy(d) => {
-                    cam_dolly = (cam_dolly + d as f64).clamp(1.6, 8.0);
-                    computer.set_camera(None, None, Some(cam_dolly));
                 }
                 Cmd::SetFocus(f) => {
                     focus_px = f.clamp(0.3, 3.0);
@@ -484,6 +522,45 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                         cycle_t0 = std::time::Instant::now();
                     }
                 }
+                Cmd::SetHdr { on, boost } => {
+                    hdr_boost = crate::hdr::boost(boost);
+                    if on != hdr_on {
+                        hdr_on = on;
+                        if let (Some(a), Some(g)) = (active.as_mut(), gpu.as_ref()) {
+                            let format = crate::hdr::pick_format(&a.formats, hdr_on);
+                            if format != a.config.format {
+                                a.config.format = format;
+                                a.surface.configure(&g.device, &a.config);
+                                // A switch is not a cold start: no warm-up. The decay
+                                // textures are lost, so the trace redraws from black.
+                                renderer = make_renderer(
+                                    g,
+                                    a.config.width,
+                                    a.config.height,
+                                    format,
+                                    &Look {
+                                        focus: focus_px,
+                                        persistence: glow_persistence,
+                                        grid: grid_on,
+                                        density: display_density,
+                                        theme: phosphor_beam::THEME_PRESETS
+                                            [beam_color % phosphor_beam::THEME_PRESETS.len()]
+                                        .1,
+                                    },
+                                );
+                                renderer_format = renderer.as_ref().map(|_| format);
+                            }
+                            HDR_STATE.store(
+                                crate::hdr::state(&a.formats, a.config.format),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        log::info!(
+                            "hdr beam: {hdr_on}, boost {hdr_boost:.2}, surface {:?}",
+                            active.as_ref().map(|a| a.config.format)
+                        );
+                    }
+                }
                 Cmd::SetReducedMotion(rm) => {
                     reduced_motion = rm;
                     if rm {
@@ -496,16 +573,6 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                     }
                     log::info!("reduced motion: {rm}");
                 }
-                Cmd::GeometryActive(on) => {
-                    geometry_active = on;
-                    if !on {
-                        geom_frame = None;
-                    }
-                    log::info!("geometry mode: {on}");
-                }
-                Cmd::GeometryFrame(f) => {
-                    geom_frame = Some(f); // latest wins
-                }
             }
         }
         if had_cmds && (active.is_none() || paused) {
@@ -517,25 +584,29 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
             continue;
         };
 
-        let source_active = crate::deck::DECK_ACTIVE.load(Ordering::Relaxed);
-        let samples = if source_active {
-            crate::deck::scope_ring()
-                .lock()
-                .unwrap()
-                .take_stereo_samples()
-        } else {
-            Vec::new()
-        };
+        let (source_active, samples, raw_peak) = with_stereo_window(|ring, meter| {
+            let source_active = crate::deck::DECK_ACTIVE.load(Ordering::Relaxed);
+            let mut samples = if source_active {
+                ring.take_stereo_samples()
+            } else {
+                Vec::new()
+            };
+            let raw_peak = crate::engine::StereoPeak::prepare(&mut samples);
+            meter.observe(raw_peak, meter_ms());
+            (source_active, samples, raw_peak)
+        });
 
-        // One unconditional frame-peak fold feeds both autogain and the geometry FX
-        // envelope (instant attack, ~100 ms release at 120 fps).
-        let frame_peak = samples.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
-        geom_env = frame_peak.max(geom_env * 0.92);
+        // Meter and autosize share the same raw pre-gain stereo window.
+        let frame_peak = raw_peak.map_or(0.0, crate::engine::StereoPeak::max);
+        let frame_level = crate::engine::frame_rms(&samples);
+        DIAL_LEVEL.observe(frame_level);
+        BAR_LEVEL.observe(frame_level);
+        for (hold, reach) in REACH.iter().zip(crate::engine::stereo_reach(&samples)) {
+            hold.observe(reach);
+        }
 
-        // Ported verbatim from desktop shell.rs: measure the raw source peak before
-        // compute, then glide Computer.gain. Empty active frames still release the
-        // peak slowly; remote geometry bypasses the local computer altogether.
-        if source_active && !geometry_active && auto_gain.enabled() {
+        // Empty and sub-threshold frames hold gain.
+        if source_active && auto_gain.enabled() {
             if let Some(gain) = auto_gain.update(frame_peak) {
                 computer.gain = gain;
                 GAIN_MILLI.store((gain * 1000.0) as u32, Ordering::Relaxed);
@@ -543,12 +614,8 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
         }
 
         // Resting-beam bookkeeping: an idle stage (no source) rests immediately; an
-        // active-but-silent source rests after the sleep window. Geometry mode IS the
-        // signal — the local ring rests by design, never the display.
-        let resting = if geometry_active {
-            silent_since = None;
-            false
-        } else if samples.is_empty() {
+        // active-but-silent source rests after the sleep window.
+        let resting = if samples.is_empty() {
             if source_active {
                 let since = *silent_since.get_or_insert_with(std::time::Instant::now);
                 since.elapsed().as_secs_f32() > REST_AFTER_SECS
@@ -563,6 +630,9 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
 
         let w = a.config.width as f32;
         let h = a.config.height as f32;
+        full_short = full_short.max(w.min(h));
+        let window = crate::engine::window_scale(w, h, full_short);
+        r.display_scale = display_density * window;
 
         // Envelope factors for this frame.
         let now = std::time::Instant::now();
@@ -599,12 +669,12 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                 }
             }
         }
-        // The pull does not tint or blur chrome: it raises real segment energy before
-        // deposition. When it returns to zero, energy already in the GPU textures keeps
-        // decaying through phosphor-beam's two-layer P7 law.
-        brightness *= bloom_energy_multiplier(bloom_pull);
-        let transform_active = scale_xy < 1.0 || scale_y < 1.0 ||
-            (brightness - 1.0).abs() > f32::EPSILON;
+        let transform_active =
+            scale_xy < 1.0 || scale_y < 1.0 || (brightness - 1.0).abs() > f32::EPSILON;
+
+        // HDR beam: on the float surface the beam and flash are lifted above SDR white.
+        // The chrome's accent (BEAM_RGB) keeps the unlifted colour.
+        let hdr_live = a.config.format == crate::hdr::FLOAT_FORMAT;
 
         // Custom light: static color, or the cycle lerping slot→slot. Timer mode loops
         // continuously; per-track mode fades one leg per CycleAdvance then holds.
@@ -631,77 +701,65 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
                         a[2] + (b[2] - a[2]) * s,
                     ]
                 };
-            r.theme = phosphor_beam::Theme::custom(cur, custom_grid);
+            let theme = phosphor_beam::Theme::custom(cur, custom_grid);
+            shown = theme;
+            r.theme = if hdr_live {
+                crate::hdr::boosted(theme, hdr_boost)
+            } else {
+                theme
+            };
             BEAM_RGB.store(pack_rgb(cur), Ordering::Relaxed);
         } else {
-            BEAM_RGB.store(
-                pack_rgb(phosphor_beam::THEME_PRESETS[beam_color].1.beam_color),
-                Ordering::Relaxed,
-            );
+            // A preset, or the colour die's fade into one.
+            let to = phosphor_beam::THEME_PRESETS[beam_color].1;
+            let theme = match preset_fade {
+                Some((from, t0)) => {
+                    let t = t0.elapsed().as_secs_f32() / cycle_secs;
+                    if t >= 1.0 {
+                        preset_fade = None;
+                        to
+                    } else {
+                        fade_theme(from, to, smoothstep(t))
+                    }
+                }
+                None => to,
+            };
+            shown = theme;
+            r.theme = if hdr_live {
+                crate::hdr::boosted(theme, hdr_boost)
+            } else {
+                theme
+            };
+            BEAM_RGB.store(pack_rgb(theme.beam_color), Ordering::Relaxed);
         }
 
-        // The graticule zooms with the figure (Ben's ask): grid spacing rides the live
-        // effective gain so a pinch reads as zooming the WORLD, not just amplifying the
-        // trace. Clamped so the grid never degenerates into stripes or one giant cell.
+        // The graticule follows effective gain so a pinch zooms the scene instead of only
+        // amplifying the trace. Clamping prevents stripes and oversized cells.
         r.grid_spacing_fraction = (0.1125 * computer.gain).clamp(0.035, 0.55);
+        r.grid_angle = crate::engine::grid_angle(computer.mode);
 
-        // The DSP reconstructs the contiguous 48 kHz tap at the selected factor. One display
-        // frame means one compute + one decay/deposit, matching desktop cadence — splitting
-        // the drained window into N separately decayed deposits was the "2-3 circles out of
-        // sync" defect (accuracy hunt, 2026-07-18), and freezing decay on empty ticks made
-        // 120 Hz read as chunk-rate judder.
+        // The DSP reconstructs the contiguous 48 kHz tap at the selected factor. Each display
+        // frame performs one compute and one decay/deposit. Splitting a drained window into
+        // multiple deposits creates overlapping traces, while skipping empty ticks freezes decay.
         let mut seg_count = 0usize;
-        let advance =
-            |r: &mut phosphor_render_gpu::GpuRenderer, segs: &[[f32; 5]], count: &mut usize| {
-                *count += segs.len();
-                if transform_active {
-                    let cx = w * 0.5;
-                    let cy = h * 0.5;
-                    let mapped: Vec<[f32; 5]> = segs
-                        .iter()
-                        .map(|s| {
-                            [
-                                cx + (s[0] - cx) * scale_xy,
-                                cy + (s[1] - cy) * scale_xy * scale_y,
-                                cx + (s[2] - cx) * scale_xy,
-                                cy + (s[3] - cy) * scale_xy * scale_y,
-                                s[4] * brightness,
-                            ]
-                        })
-                        .collect();
-                    r.advance(&mapped);
-                } else {
-                    r.advance(segs);
-                }
-            };
-
-        if geometry_active {
-            // The desktop's beam, letterboxed into this panel; empty advances keep the
-            // decay honest between frames.
-            if let Some(f) = geom_frame.take() {
-                let aspect = f.aspect.max(0.05);
-                let rect_w = w.min(h * aspect);
-                let rect_h = rect_w / aspect;
-                let ox = (w - rect_w) * 0.5;
-                let oy = (h - rect_h) * 0.5;
-                let segs: Vec<[f32; 5]> = f
-                    .points
-                    .windows(2)
-                    .map(|p| {
-                        [
-                            ox + p[0][0] * rect_w,
-                            oy + p[0][1] * rect_h,
-                            ox + p[1][0] * rect_w,
-                            oy + p[1][1] * rect_h,
-                            f.intensity,
-                        ]
+        let advance = |r: &mut phosphor_render_gpu::GpuRenderer,
+                       segs: &[[f32; 5]],
+                       count: &mut usize| {
+            *count += segs.len();
+            if transform_active {
+                let mapped: Vec<[f32; 5]> = segs
+                    .iter()
+                    .map(|s| {
+                        crate::engine::map_deposit_segment(s, w, h, scale_xy, scale_y, brightness)
                     })
                     .collect();
-                advance(r, &segs, &mut seg_count);
+                r.advance(&mapped);
             } else {
-                advance(r, &[], &mut seg_count);
+                r.advance(segs);
             }
-        } else if resting {
+        };
+
+        if resting {
             // The resting beam: a small breathing point at center — never a black mystery.
             rest_phase += 1.0 / 40.0;
             let i = 0.45 + 0.25 * (rest_phase * 0.8).sin();
@@ -713,21 +771,12 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
         } else {
             // Beam-to-gravity: odd quadrants compute in the swapped space so the figure
             // keeps true aspect, then endpoints map by pure quarter-turns — no scaling.
-            let (cw, ch) = if view_rotation % 2 == 1 { (h, w) } else { (w, h) };
-            let mut segments = crate::engine::compute_scope_frame(&mut computer, &samples, cw, ch);
-            // Geometry FX bends the freshly computed beam BEFORE the quarter-turn remap,
-            // so it composes with every mode and every rotation lock. Local beams only —
-            // remote geometry frames and the resting dot never reach this branch.
-            if geom_fx != 0 && geom_amount > 0.0 {
-                let dt = geom_last.elapsed().as_secs_f32().clamp(0.0, 0.05);
-                geom_phase += dt * match geom_fx {
-                    2 => geom_amount * (0.5 + 5.0 * geom_env.min(1.2)), // audio-whipped spin
-                    _ => 0.6,                                          // tunnel breathing clock
-                };
-                segments =
-                    crate::engine::apply_geom_fx(&segments, cw, ch, geom_fx, geom_amount, geom_phase, geom_env);
-            }
-            geom_last = std::time::Instant::now();
+            let (cw, ch) = if view_rotation % 2 == 1 {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            let segments = crate::engine::compute_scope_frame(&mut computer, &samples, cw, ch);
             if view_rotation == 0 {
                 advance(r, &segments, &mut seg_count);
             } else {
@@ -811,26 +860,6 @@ fn render_thread(rx: mpsc::Receiver<Cmd>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::bloom_energy_multiplier;
-
-    #[test]
-    fn bloom_energy_is_clamped_continuous_and_monotonic() {
-        assert_eq!(bloom_energy_multiplier(-1.0), 1.0);
-        assert_eq!(bloom_energy_multiplier(0.0), 1.0);
-        assert!((bloom_energy_multiplier(1.0) - 2.8).abs() < 1e-6);
-        assert_eq!(bloom_energy_multiplier(2.0), bloom_energy_multiplier(1.0));
-
-        let mut previous = bloom_energy_multiplier(0.0);
-        for step in 1..=100 {
-            let current = bloom_energy_multiplier(step as f32 / 100.0);
-            assert!(current > previous);
-            previous = current;
-        }
-    }
-}
-
 fn create_surface(
     instance: &wgpu::Instance,
     window: &SendWindow,
@@ -850,20 +879,71 @@ fn create_surface(
     .map_err(|e| format!("create_surface: {e}"))
 }
 
+/// The settings a new renderer starts with.
+struct Look {
+    focus: f32,
+    persistence: f32,
+    grid: bool,
+    density: f32,
+    theme: phosphor_beam::Theme,
+}
+
+fn make_renderer(
+    g: &Gpu,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    look: &Look,
+) -> Option<phosphor_render_gpu::GpuRenderer> {
+    match phosphor_render_gpu::GpuRenderer::new_for_surface(
+        &g.adapter,
+        g.device.clone(),
+        g.queue.clone(),
+        width,
+        height,
+        2,
+        format,
+    ) {
+        Ok(mut r) => {
+            r.beam_focus = look.focus;
+            r.persistence = look.persistence;
+            r.grid_enabled = look.grid;
+            r.display_scale = look.density;
+            r.theme = look.theme;
+            if format == crate::hdr::FLOAT_FORMAT {
+                // The float surface takes linear light. The engine gamma-encodes in the
+                // shader for every format that is not sRGB, which is wrong here.
+                r.hardware_encodes = true;
+            }
+            Some(r)
+        }
+        Err(e) => {
+            log::error!("GpuRenderer::new_for_surface: {e}");
+            None
+        }
+    }
+}
+
 fn configure(
     g: &Gpu,
     surface: &wgpu::Surface<'_>,
     width: u32,
     height: u32,
     target_fps: i32,
-) -> (wgpu::SurfaceConfiguration, Vec<wgpu::PresentMode>) {
+    hdr_on: bool,
+) -> (
+    wgpu::SurfaceConfiguration,
+    Vec<wgpu::PresentMode>,
+    Vec<wgpu::TextureFormat>,
+) {
     let caps = surface.get_capabilities(&g.adapter);
-    let format = caps
-        .formats
-        .iter()
-        .find(|f| f.is_srgb())
-        .copied()
-        .unwrap_or(caps.formats[0]);
+    let format = crate::hdr::pick_format(&caps.formats, hdr_on);
+    // What the driver offers, for the HDR question: a 16-bit float entry here is the door.
+    log::info!(
+        "surface formats offered: {:?}; using {:?}",
+        caps.formats,
+        format
+    );
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -875,7 +955,7 @@ fn configure(
         desired_maximum_frame_latency: 2,
     };
     surface.configure(&g.device, &config);
-    (config, caps.present_modes)
+    (config, caps.present_modes, caps.formats)
 }
 
 fn bring_up(
@@ -884,6 +964,7 @@ fn bring_up(
     width: u32,
     height: u32,
     target_fps: i32,
+    hdr_on: bool,
 ) -> Result<Active, String> {
     if gpu.is_none() {
         let instance = wgpu::Instance::default();
@@ -904,23 +985,26 @@ fn bring_up(
             device,
             queue,
         };
-        let (config, present_caps) = configure(&g, &surface, width, height, target_fps);
+        let (config, present_caps, formats) =
+            configure(&g, &surface, width, height, target_fps, hdr_on);
         log::info!("present modes: {present_caps:?}");
         *gpu = Some(g);
         return Ok(Active {
             surface,
             config,
             present_caps,
+            formats,
             _window: window,
         });
     }
     let g = gpu.as_ref().unwrap();
     let surface = create_surface(&g.instance, &window)?;
-    let (config, present_caps) = configure(g, &surface, width, height, target_fps);
+    let (config, present_caps, formats) = configure(g, &surface, width, height, target_fps, hdr_on);
     Ok(Active {
         surface,
         config,
         present_caps,
+        formats,
         _window: window,
     })
 }

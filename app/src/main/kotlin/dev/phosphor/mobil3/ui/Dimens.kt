@@ -16,36 +16,23 @@ object Dim {
     val flatKey = 44.dp        // flat hairline keys
     val cardMarginH = 12.dp    // chrome floats clear of the display's side glass
     val cardMarginBottom = 10.dp
-    val sheetPad = 16.dp
     val consolePadH = 14.dp
     val consolePadV = 10.dp
     val rowPad = 14.dp
     val gap = 8.dp
     val gapLg = 12.dp
-    val popoutGap = 8.dp         // measured from the console card's outer top edge
-    val popoutWidth = 180.dp     // hugs the 2×2 nav grid + quick-toggle row
-    val popoutPad = 8.dp         // inner card padding — dense but still breathing
-    val popoutGridGap = 6.dp     // between the four destination cells
-    val popoutPullTravel = 184.dp
     val landscapeConsoleMaxWidth = 620.dp
-    val landscapeSheetMaxWidth = 600.dp
+    val landscapeBarMaxWidth = 860.dp   // the plate's shoulders want the width; its middle is low
     val landscapeBandMaxWidth = 760.dp
+    val barReach = 124.dp       // how far in from the chrome's bottom edge the bar can stand
+    val statusReach = 96.dp     // and the status band's lines from its top
     val bottomGestureBand = 88.dp
     // Top band belongs to Android's transient-bars swipe — never gain/orbit.
     val topGestureBand = 56.dp
     val sheetDismissDistance = 72.dp
     val chromeFlickVelocity = 920.dp // dp per second; converted at the gesture boundary
 
-    // A tall sheet narrows only at its top edge, like a page pinched into a
-    // binding. The border follows this geometry; there is no elevation/shadow.
-    val sheetCurlInset = 20.dp
-    val sheetCurlDepth = 14.dp
-    const val sheetCurlStartFraction = 0.72f
-    const val sheetCurlFullFraction = 0.94f
-
     const val consoleAlpha = 0.86f   // trace ghosts through the console
-    const val sheetAlpha = 0.94f
-    const val scrimAlpha = 0.40f
     const val chromeLuminanceCap = 0.60f // burn-in: chrome never exceeds ~60% of panel max
 }
 
@@ -57,7 +44,7 @@ val LocalChromeLandscape = staticCompositionLocalOf { false }
 // counter-rotate so they read from the edge the user is actually viewing from.
 val LocalUiUpright = staticCompositionLocalOf { 0 }
 
-// ── The upright primitive (Ben's ask #1) ──────────────────────────────────────
+// Upright layout primitive for quarter-turn UI placement.
 // ONE correct quadrant rotation. The naive `graphicsLayer { rotationZ = q*-90 }`
 // rotated a cell's pixels WITHOUT re-measuring, so at 90°/270° a label clipped and
 // misaligned against its un-rotated bounds. This remeasures the child with SWAPPED

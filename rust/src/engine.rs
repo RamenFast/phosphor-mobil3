@@ -2,8 +2,176 @@
 
 use phosphor_dsp::{Computer, Mode};
 
-/// Desktop-v3 autosize law, kept host-testable here rather than buried in the
-/// Android render loop. Constants and update order are verbatim from shell.rs:
+/// One complete, finite stereo tap window, before display gain or DSP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct StereoPeak {
+    pub left: f32,
+    pub right: f32,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl StereoPeak {
+    /// Compact malformed frames out of the same vector the DSP will consume.
+    pub(crate) fn prepare(samples: &mut Vec<f32>) -> Option<Self> {
+        let mut peak = Self {
+            left: 0.0,
+            right: 0.0,
+        };
+        let mut kept = 0;
+        for frame in 0..samples.len() / 2 {
+            let (left, right) = (samples[frame * 2], samples[frame * 2 + 1]);
+            if !left.is_finite() || !right.is_finite() {
+                continue;
+            }
+            peak.left = peak.left.max(left.abs());
+            peak.right = peak.right.max(right.abs());
+            samples[kept] = left;
+            samples[kept + 1] = right;
+            kept += 2;
+        }
+        samples.truncate(kept);
+        (kept != 0).then_some(peak)
+    }
+
+    pub(crate) fn max(self) -> f32 {
+        self.left.max(self.right)
+    }
+
+    pub(crate) fn json(self) -> serde_json::Value {
+        let dbfs = |peak: f32| (peak > 0.0).then(|| 20.0 * peak.log10());
+        serde_json::json!({
+            "left": self.left, "right": self.right,
+            "left_dbfs": dbfs(self.left), "right_dbfs": dbfs(self.right),
+        })
+    }
+}
+
+/// The foreground 500ms stats read consumes this bounded window, not a second audio tap.
+#[derive(Default)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct StereoWindow {
+    peak: Option<StereoPeak>,
+    started_ms: u64,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl StereoWindow {
+    pub(crate) const fn new() -> Self {
+        Self {
+            peak: None,
+            started_ms: 0,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, peak: Option<StereoPeak>, now_ms: u64) {
+        let Some(peak) = peak else {
+            return;
+        };
+        if now_ms.saturating_sub(self.started_ms) > 500 {
+            self.peak = None;
+        }
+        self.peak = Some(match self.peak {
+            Some(old) => StereoPeak {
+                left: old.left.max(peak.left),
+                right: old.right.max(peak.right),
+            },
+            None => {
+                self.started_ms = now_ms;
+                peak
+            }
+        });
+    }
+
+    pub(crate) fn take(&mut self, now_ms: u64) -> Option<StereoPeak> {
+        self.peak
+            .take()
+            .filter(|_| now_ms.saturating_sub(self.started_ms) <= 500)
+    }
+}
+
+/// The producer and source boundaries use this same lock order. A drained old batch
+/// finishes publication before a boundary can clear it, never after that clear.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn with_stereo_window<T>(
+    ring: &std::sync::Mutex<phosphor_audio::SampleRing>,
+    meter: &std::sync::Mutex<StereoWindow>,
+    work: impl FnOnce(&mut phosphor_audio::SampleRing, &mut StereoWindow) -> T,
+) -> T {
+    let mut ring = ring.lock().unwrap();
+    let mut meter = meter.lock().unwrap();
+    work(&mut ring, &mut meter)
+}
+
+/// Root mean square of one frame's interleaved stereo samples, before display gain.
+/// Mastered music pins its peaks; its energy still moves with the beat.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn frame_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = samples.iter().map(|s| s * s).sum();
+    let rms = (sum / samples.len() as f32).sqrt();
+    if rms.is_finite() { rms } else { 0.0 }
+}
+
+/// A level read for the glass: the loudest frame since the last read, so a reader on
+/// its own clock never falls between two frames. One reader each; a read empties it.
+/// The zoom dial has one and the bar has one, so neither takes the other's frames.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct LevelHold(std::sync::atomic::AtomicU32);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl LevelHold {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU32::new(0))
+    }
+
+    pub(crate) fn observe(&self, level: f32) {
+        if !level.is_finite() || level <= 0.0 {
+            return;
+        }
+        let milli = (level.min(4.0) * 1000.0) as u32;
+        self.0
+            .fetch_max(milli, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn take(&self) -> f32 {
+        self.0.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
+    }
+}
+
+/// How far one window reaches, before display gain, along the four lines a stereo figure is
+/// bounded by: left, right, and the two diagonals, the sum and the difference each over root two.
+/// The diagonals are in the deflection's own unit, so xy45 draws them at the same scale.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn stereo_reach(samples: &[f32]) -> [f32; 4] {
+    let mut reach = [0.0f32; 4];
+    for frame in samples.chunks_exact(2) {
+        let (left, right) = (frame[0], frame[1]);
+        let sum = (left + right) * std::f32::consts::FRAC_1_SQRT_2;
+        let difference = (left - right) * std::f32::consts::FRAC_1_SQRT_2;
+        for (most, value) in reach.iter_mut().zip([left, right, sum, difference]) {
+            *most = most.max(value.abs());
+        }
+    }
+    reach
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn grid_angle(mode: Mode) -> f32 {
+    if mode == Mode::Xy45 {
+        std::f32::consts::FRAC_PI_4
+    } else {
+        0.0
+    }
+}
+
+/// The manual deflection gain range. The app's ZoomRange.kt holds the same pair.
+pub(crate) const MANUAL_GAIN_MIN: f32 = 0.1;
+pub(crate) const MANUAL_GAIN_MAX: f32 = 25.0;
+
+/// Autosize holds through silence. Sounding frames retain the desktop constants:
 /// instant peak attack, 0.999 release, 0.92 headroom, 0.01 floor, 0.1..6 target,
 /// and a 0.05 effective-gain glide.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -11,6 +179,7 @@ pub(crate) struct AutoGain {
     enabled: bool,
     peak: f32,
     effective: f32,
+    reset_open: u64,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -19,26 +188,23 @@ impl AutoGain {
         Self {
             enabled: false,
             peak: 0.0,
-            effective: manual_gain.clamp(0.1, 7.0),
+            effective: manual_gain.clamp(MANUAL_GAIN_MIN, MANUAL_GAIN_MAX),
+            reset_open: 0,
         }
     }
 
     pub(crate) fn set_auto(&mut self, on: bool, manual_gain: f32) -> f32 {
         self.enabled = on;
-        if on {
-            // Re-measure from the next sound; the glide starts wherever it was.
-            self.peak = 0.0;
-        } else {
-            self.effective = manual_gain.clamp(0.1, 7.0);
+        if !on {
+            self.effective = manual_gain.clamp(MANUAL_GAIN_MIN, MANUAL_GAIN_MAX);
         }
         self.effective
     }
 
     pub(crate) fn set_manual(&mut self, gain: f32) -> f32 {
         self.enabled = false;
-        // Manual reaches 7 (Ben's ask); the AUTO target law below stays 0.1..6
-        // desktop-verbatim.
-        self.effective = gain.clamp(0.1, 7.0);
+        // Manual gain reaches 25 while automatic gain stays within the desktop 0.1..6 range.
+        self.effective = gain.clamp(MANUAL_GAIN_MIN, MANUAL_GAIN_MAX);
         self.effective
     }
 
@@ -46,9 +212,19 @@ impl AutoGain {
         self.enabled
     }
 
+    pub(crate) fn new_local_item(&mut self, proven_open: u64, current_open: u64) {
+        if proven_open != 0 && proven_open == current_open && proven_open != self.reset_open {
+            self.peak = 0.0;
+            self.reset_open = proven_open;
+        }
+    }
+
     pub(crate) fn update(&mut self, peak: f32) -> Option<f32> {
         if !self.enabled {
             return None;
+        }
+        if !peak.is_finite() || peak < 0.02 {
+            return Some(self.effective);
         }
         self.peak = peak.max(self.peak * 0.999);
         let target = (0.92 / self.peak.max(0.01)).clamp(0.1, 6.0);
@@ -83,8 +259,8 @@ pub fn engine_info() -> String {
     .to_string()
 }
 
-/// Synthetic scope feed for M1: an evolving Lissajous figure, phase-continuous across
-/// frames, sample-domain identical to what a real track would push. Host-testable.
+/// Host-testable synthetic scope feed: an evolving, phase-continuous Lissajous figure
+/// in the same sample domain as a real track.
 pub struct Feeder {
     t0: std::time::Instant,
     last: f64,
@@ -114,115 +290,46 @@ pub(crate) fn compute_scope_frame(
     computer.compute(samples, width, height).to_vec()
 }
 
-/// Geometry FX stage: a 2D transform on this frame's beam segments, applied AFTER dsp
-/// compute and BEFORE the view-rotation quarter-turn remap + deposit, so it composes
-/// with every mode. `kind`: 0 off · 1 kaleido · 2 spin · 3 tunnel · 4 pulse.
-/// `amount` 0..1 is depth; `phase` is the render loop's accumulated spin/twist clock
-/// (radians); `env` is the fast-attack audio envelope. Phone-local by design — remote
-/// desktop frames and the resting dot never pass through here.
+/// Final deposit transform used by the Android renderer's existing tube envelopes.
+/// Geometry changes preserve segment energy. Only the startup cathode envelope scales it.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn apply_geom_fx(
-    segs: &[[f32; 5]],
-    w: f32,
-    h: f32,
-    kind: u8,
-    amount: f32,
-    phase: f32,
-    env: f32,
-) -> Vec<[f32; 5]> {
-    let a = amount.clamp(0.0, 1.0);
-    if kind == 0 || a <= 0.0 || segs.is_empty() {
-        return segs.to_vec();
-    }
-    let (cx, cy) = (w * 0.5, h * 0.5);
-    let s = 0.5 * w.min(h);
-    let e = env.clamp(0.0, 1.25);
-    let norm = |x: f32, y: f32| ((x - cx) / s, (y - cy) / s);
-    let denorm = |u: f32, v: f32| (u * s + cx, v * s + cy);
-    let rot = |u: f32, v: f32, c: f32, sn: f32| (u * c - v * sn, u * sn + v * c);
+pub(crate) fn map_deposit_segment(
+    segment: &[f32; 5],
+    width: f32,
+    height: f32,
+    scale_xy: f32,
+    scale_y: f32,
+    brightness: f32,
+) -> [f32; 5] {
+    let cx = width * 0.5;
+    let cy = height * 0.5;
+    [
+        cx + (segment[0] - cx) * scale_xy,
+        cy + (segment[1] - cy) * scale_xy * scale_y,
+        cx + (segment[2] - cx) * scale_xy,
+        cy + (segment[3] - cy) * scale_xy * scale_y,
+        segment[4] * brightness,
+    ]
+}
 
-    match kind {
-        1 => {
-            // KALEIDO: dihedral replication — n rotated copies plus their mirror family,
-            // intensity scaled to near-conserve total deposited light.
-            let n = 2 + (a * 3.999) as usize; // 2..5 sectors
-            let mirror = segs.len() * 2 * n <= 24_000; // perf cap: drop mirrors, keep rotations
-            let copies = if mirror { 2 * n } else { n };
-            let gain = (copies as f32).powf(-0.6);
-            let mut out = Vec::with_capacity(segs.len() * copies);
-            for k in 0..n {
-                let alpha = std::f32::consts::TAU * k as f32 / n as f32;
-                let (c, sn) = (alpha.cos(), alpha.sin());
-                for seg in segs {
-                    let (u1, v1) = norm(seg[0], seg[1]);
-                    let (u2, v2) = norm(seg[2], seg[3]);
-                    let i = seg[4] * gain;
-                    let (ru1, rv1) = rot(u1, v1, c, sn);
-                    let (ru2, rv2) = rot(u2, v2, c, sn);
-                    let (x1, y1) = denorm(ru1, rv1);
-                    let (x2, y2) = denorm(ru2, rv2);
-                    out.push([x1, y1, x2, y2, i]);
-                    if mirror {
-                        let (mu1, mv1) = rot(u1, -v1, c, sn);
-                        let (mu2, mv2) = rot(u2, -v2, c, sn);
-                        let (x1, y1) = denorm(mu1, mv1);
-                        let (x2, y2) = denorm(mu2, mv2);
-                        out.push([x1, y1, x2, y2, i]);
-                    }
-                }
-            }
-            out
-        }
-        2 => {
-            // SPIN: rotate the whole figure by the accumulated phase (the loop integrates
-            // an audio-reactive rate into `phase`; the transform itself is pure).
-            let (c, sn) = (phase.cos(), phase.sin());
-            segs.iter()
-                .map(|seg| {
-                    let (u1, v1) = norm(seg[0], seg[1]);
-                    let (u2, v2) = norm(seg[2], seg[3]);
-                    let (ru1, rv1) = rot(u1, v1, c, sn);
-                    let (ru2, rv2) = rot(u2, v2, c, sn);
-                    let (x1, y1) = denorm(ru1, rv1);
-                    let (x2, y2) = denorm(ru2, rv2);
-                    [x1, y1, x2, y2, seg[4]]
-                })
-                .collect()
-        }
-        3 => {
-            // TUNNEL: polar warp with the unit circle as fixed point — the center pinches
-            // out to a ring mouth, plus a center-weighted breathing twist.
-            let breathe = (0.6 * phase).sin();
-            segs.iter()
-                .map(|seg| {
-                    let mut pts = [(seg[0], seg[1]), (seg[2], seg[3])];
-                    for p in &mut pts {
-                        let (u, v) = norm(p.0, p.1);
-                        let r = (u * u + v * v).sqrt();
-                        let theta = v.atan2(u);
-                        let r2 = (1.0 - a) * r + a * (0.30 + 0.70 * r * r);
-                        let t2 = theta + a * (1.0 - r.min(1.0)) * breathe;
-                        *p = denorm(r2 * t2.cos(), r2 * t2.sin());
-                    }
-                    [pts[0].0, pts[0].1, pts[1].0, pts[1].1, seg[4]]
-                })
-                .collect()
-        }
-        _ => {
-            // PULSE: audio-pumped zoom — instant attack rides the envelope's release.
-            let z = 1.0 + 0.6 * a * e;
-            segs.iter()
-                .map(|seg| {
-                    let (u1, v1) = norm(seg[0], seg[1]);
-                    let (u2, v2) = norm(seg[2], seg[3]);
-                    let (x1, y1) = denorm(u1 * z, v1 * z);
-                    let (x2, y2) = denorm(u2 * z, v2 * z);
-                    [x1, y1, x2, y2, seg[4]]
-                })
-                .collect()
-        }
+/// A window smaller than the whole screen (picture-in-picture, a split screen) shows the whole
+/// picture made small: 1.0 on the full surface, the ratio of the short sides below it. The beam's
+/// width is multiplied by this; a segment's energy is left as it is (BrightnessRetirementTest).
+/// Without it the beam kept its width in
+/// pixels while the figure shrank, and the scope in picture-in-picture went thick and white
+/// (Ben, 2026-12-08: "the scope looks different than the settings inside the app have it set to").
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn window_scale(width: f32, height: f32, full_short: f32) -> f32 {
+    let short = width.min(height);
+    if full_short <= 0.0 || short <= 0.0 {
+        1.0
+    } else {
+        (short / full_short).clamp(WINDOW_SCALE_FLOOR, 1.0)
     }
 }
+
+/// Below this the beam would be thinner than the buffer can hold.
+pub(crate) const WINDOW_SCALE_FLOOR: f32 = 0.2;
 
 impl Feeder {
     pub fn new() -> Feeder {
@@ -258,16 +365,100 @@ impl Feeder {
     }
 }
 
+impl Default for Feeder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use phosphor_audio::SampleRing;
     use phosphor_dsp::{Computer, Mode};
 
-    /// The accuracy regression (2026-07-18): a pure 440 Hz quadrature circle, produced in
-    /// 10 ms/100 Hz capture chunks and drained at 120 Hz exactly like the phone, must be
-    /// phase-contiguous across every window boundary AND reconstruct as ONE deposit per
-    /// display frame — the old renderer-side substep loop split it into N separately
-    /// decayed passes (Ben's "2-3 circles out of sync") and froze decay on empty ticks.
+    #[test]
+    fn a_window_reaches_along_both_channels_and_both_diagonals() {
+        use super::stereo_reach;
+        let root = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(stereo_reach(&[]), [0.0; 4]);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        // Mono at full scale: all sum, no difference.
+        assert!(near(
+            stereo_reach(&[1.0, 1.0, -1.0, -1.0]),
+            [1.0, 1.0, 2.0 * root, 0.0]
+        ));
+        // Out of phase it is the other way round.
+        assert!(near(stereo_reach(&[0.5, -0.5]), [0.5, 0.5, 0.0, root]));
+        // The furthest of each, from different frames, whatever the sign.
+        assert!(near(
+            stereo_reach(&[-0.8, 0.0, 0.0, 0.3]),
+            [0.8, 0.3, 0.8 * root, 0.8 * root]
+        ));
+    }
+
+    #[test]
+    fn a_small_window_is_the_whole_picture_made_small() {
+        use super::{WINDOW_SCALE_FLOOR, window_scale};
+        // The whole screen, upright or sideways, is 1.
+        assert_eq!(window_scale(1080.0, 2340.0, 1080.0), 1.0);
+        assert_eq!(window_scale(2340.0, 1080.0, 1080.0), 1.0);
+        // Picture-in-picture on a 1080 screen: the short sides' ratio.
+        assert!((window_scale(334.0, 594.0, 1080.0) - 334.0 / 1080.0).abs() < 1e-6);
+        // Never above 1, never under the floor, and 1 before any surface was seen.
+        assert_eq!(window_scale(1440.0, 3120.0, 1080.0), 1.0);
+        assert_eq!(window_scale(40.0, 70.0, 1080.0), WINDOW_SCALE_FLOOR);
+        assert_eq!(window_scale(334.0, 594.0, 0.0), 1.0);
+        assert_eq!(window_scale(0.0, 0.0, 1080.0), 1.0);
+    }
+
+    #[test]
+    fn render_deposit_energy_stays_exact_across_geometry_and_surface_sizes() {
+        // Exercise real DSP segments through the renderer's final deposit transform.
+        let mut computer = Computer::new();
+        super::set_reconstruction_rate(&mut computer, 4);
+        computer.mode = Mode::Xy;
+        computer.beam_energy = 13.5;
+        let samples: Vec<f32> = (0..480)
+            .flat_map(|n| {
+                let phase = std::f32::consts::TAU * 440.0 * n as f32 / 48_000.0;
+                [phase.sin() * 0.7, phase.cos() * 0.7]
+            })
+            .collect();
+        let segments = super::compute_scope_frame(&mut computer, &samples, 1080.0, 1920.0);
+        assert!(!segments.is_empty());
+        assert!(segments.iter().any(|s| s[4] > 0.0));
+        for (width, height) in [(1080.0, 1920.0), (1920.0, 1080.0), (480.0, 270.0)] {
+            for step in 0..=100 {
+                let scale = step as f32 / 100.0;
+                for segment in &segments {
+                    let mapped =
+                        super::map_deposit_segment(segment, width, height, 1.0, scale, 1.0);
+                    assert_eq!(mapped[4].to_bits(), segment[4].to_bits());
+                }
+            }
+        }
+        assert_eq!(computer.beam_energy, 13.5);
+    }
+
+    #[test]
+    fn render_deposit_retains_cathode_envelope_and_nondefault_energy() {
+        let segment = [10.0, 20.0, 30.0, 40.0, 2.75];
+        for step in 0..=100 {
+            let brightness = step as f32 / 100.0;
+            let mapped = super::map_deposit_segment(&segment, 100.0, 200.0, 0.5, 0.25, brightness);
+            assert_eq!(&mapped[..4], &[30.0, 90.0, 40.0, 92.5]);
+            assert_eq!(mapped[4], 2.75 * brightness);
+        }
+        assert_eq!(
+            super::map_deposit_segment(&segment, 100.0, 200.0, 1.0, 1.0, 1.0),
+            segment
+        );
+    }
+
+    /// A pure 440 Hz quadrature circle, produced in 10 ms capture chunks and drained at
+    /// 120 Hz, must stay phase-contiguous across window boundaries and reconstruct as one
+    /// deposit per display frame. Renderer-side substeps once created overlapping circles
+    /// and froze decay on empty ticks.
     #[test]
     fn pure_circle_render_path_reconstructs_at_selected_rate() {
         const RATE: usize = 48_000;
@@ -326,7 +517,10 @@ mod tests {
             "phase_discontinuities=0 nonempty_windows={nonempty} pushed_frames={pushed_frames} \
              display_advances={display_advances} first_10ms_segments={first_nonempty_segments}",
         );
-        assert_eq!(display_advances, 60, "active display cadence must never freeze on an empty tap");
+        assert_eq!(
+            display_advances, 60,
+            "active display cadence must never freeze on an empty tap"
+        );
         assert_eq!(
             first_nonempty_segments, 1_919,
             "4x must reconstruct the contiguous 480-frame window to 1,920 points",
@@ -359,14 +553,306 @@ mod tests {
         ag.set_auto(true, 1.0);
         let loud = ag.update(20.0).unwrap(); // target clamps to 0.1
         assert!((loud - 0.955).abs() < 1e-6, "loud={loud}");
-        let released = ag.update(0.0).unwrap(); // tracked peak is 20 * 0.999
+        let released = ag.update(0.02).unwrap(); // Only sounding frames release the tracked peak.
         let expected_target = (0.92_f32 / (20.0_f32 * 0.999)).clamp(0.1, 6.0);
         let expected = loud + (expected_target - loud) * 0.05;
         assert!((released - expected).abs() < 1e-6, "released={released}");
 
-        ag.set_auto(true, 1.0);
-        let quiet = ag.update(0.0).unwrap(); // 0.01 floor -> target clamps to 6
+        ag.new_local_item(1, 1);
+        let quiet = ag.update(0.02).unwrap(); // New quiet track's target clamps to 6.
         assert!((quiet - (released + (6.0 - released) * 0.05)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dial_level_is_the_loudest_frame_since_the_last_read() {
+        assert_eq!(super::frame_rms(&[]), 0.0);
+        assert!((super::frame_rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-6);
+        assert!((super::frame_rms(&[1.0, 0.0, 0.0, 0.0]) - 0.5).abs() < 1e-6);
+        assert_eq!(super::frame_rms(&[f32::NAN, 0.0]), 0.0);
+
+        let hold = super::LevelHold::new();
+        assert_eq!(hold.take(), 0.0);
+        hold.observe(0.2);
+        hold.observe(0.7);
+        hold.observe(0.0); // An empty frame between two buffers does not lower the read.
+        hold.observe(0.3);
+        hold.observe(f32::NAN);
+        assert!((hold.take() - 0.7).abs() < 1e-3);
+        assert_eq!(hold.take(), 0.0); // A read empties it.
+        hold.observe(99.0);
+        assert!((hold.take() - 4.0).abs() < 1e-3);
+
+        // The level rides the frame the renderer already drains: no second audio tap, and
+        // one measure of that frame for both readers.
+        let render = include_str!("render.rs");
+        assert_eq!(render.matches("frame_rms(&samples)").count(), 1);
+        assert!(render.contains("let frame_level = crate::engine::frame_rms(&samples);"));
+        assert!(render.contains("DIAL_LEVEL.observe(frame_level);"));
+        assert!(render.contains("BAR_LEVEL.observe(frame_level);"));
+        let glue = include_str!("jni_glue.rs");
+        assert_eq!(glue.matches("crate::render::DIAL_LEVEL.take()").count(), 1);
+        assert_eq!(glue.matches("crate::render::BAR_LEVEL.take()").count(), 1);
+    }
+
+    #[test]
+    fn stereo_peak_raw_channels_dbfs_and_one_shared_tap() {
+        for (input, expected) in [
+            (vec![0.0, 0.0, -0.5, 0.0], (0.5, 0.0)),
+            (vec![0.0, -0.25, 0.0, 0.125], (0.0, 0.25)),
+            (vec![-1.0, 0.25, 0.5, -0.125], (1.0, 0.25)),
+        ] {
+            let mut ring = SampleRing::new(48_000);
+            ring.push_interleaved(&input);
+            let mut samples = ring.take_stereo_samples();
+            let peak = super::StereoPeak::prepare(&mut samples).unwrap();
+            assert_eq!((peak.left, peak.right), expected);
+            assert!(ring.take_stereo_samples().is_empty());
+            let raw = peak.json();
+            for (key, magnitude) in [("left", peak.left), ("right", peak.right)] {
+                assert_eq!(raw[key].as_f64().unwrap(), magnitude as f64);
+                let db = &raw[format!("{key}_dbfs")];
+                if magnitude == 0.0 {
+                    assert!(db.is_null());
+                } else {
+                    assert!(
+                        (db.as_f64().unwrap() - 20.0 * (magnitude as f64).log10()).abs() < 1e-5
+                    );
+                }
+            }
+            for gain in [0.1, 1.0, 6.0, 7.0] {
+                let mut computer = Computer::new();
+                computer.gain = gain;
+                super::compute_scope_frame(&mut computer, &samples, 1080.0, 1920.0);
+                assert_eq!(peak.json(), raw);
+            }
+        }
+        // Android source boundary: the renderer, not this host test, owns the production tap.
+        let render = include_str!("render.rs");
+        assert_eq!(render.matches("take_stereo_samples()").count(), 1);
+        assert!(render.contains("StereoPeak::prepare(&mut samples)"));
+        assert!(render.contains("raw_peak.map_or(0.0, crate::engine::StereoPeak::max)"));
+        assert!(render.contains("compute_scope_frame(&mut computer, &samples"));
+        assert!(!include_str!("jni_glue.rs").contains("take_stereo_samples"));
+    }
+
+    #[test]
+    fn stereo_peak_silence_no_data_finite_pairs_and_odd_tail_are_distinct() {
+        let mut ring = SampleRing::new(48_000);
+        ring.push_interleaved(&[0.5]);
+        assert_eq!(
+            super::StereoPeak::prepare(&mut ring.take_stereo_samples()),
+            None
+        );
+        ring.push_interleaved(&[-0.25]);
+        let completed = super::StereoPeak::prepare(&mut ring.take_stereo_samples()).unwrap();
+        assert_eq!((completed.left, completed.right), (0.5, 0.25));
+        for mut samples in [
+            vec![],
+            vec![0.8],
+            vec![f32::NAN, 0.0],
+            vec![0.0, f32::INFINITY],
+        ] {
+            assert_eq!(super::StereoPeak::prepare(&mut samples), None);
+            assert!(samples.is_empty());
+        }
+        let mut samples = vec![0.0, 0.0];
+        let silence = super::StereoPeak::prepare(&mut samples).unwrap();
+        assert_eq!(silence.max(), 0.0);
+        assert_eq!(silence.json()["left"], 0.0);
+        assert!(silence.json()["left_dbfs"].is_null());
+        let mut samples = vec![f32::NAN, 1.0, -0.5, 0.25, 0.0, f32::NEG_INFINITY, 100.0];
+        let peak = super::StereoPeak::prepare(&mut samples).unwrap();
+        assert_eq!(samples, [-0.5, 0.25]);
+        assert_eq!((peak.left, peak.right), (0.5, 0.25));
+        let over = super::StereoPeak {
+            left: 2.0,
+            right: f32::MIN_POSITIVE,
+        }
+        .json();
+        assert!(over["left_dbfs"].as_f64().unwrap() > 6.0);
+        assert!(over["right_dbfs"].as_f64().unwrap().is_finite());
+    }
+
+    #[test]
+    fn stereo_peak_window_keeps_empty_presentation_gaps_but_expires_and_consumes() {
+        let mut meter = super::StereoWindow::new();
+        assert_eq!(meter.take(0), None);
+        let left = super::StereoPeak {
+            left: 0.5,
+            right: 0.0,
+        };
+        let right = super::StereoPeak {
+            left: 0.0,
+            right: 0.25,
+        };
+        meter.observe(Some(left), 10);
+        for frame in 2..60 {
+            meter.observe(None, frame * 8);
+        }
+        meter.observe(Some(right), 490);
+        assert_eq!(
+            meter.take(500),
+            Some(super::StereoPeak {
+                left: 0.5,
+                right: 0.25
+            })
+        );
+        assert_eq!(meter.take(501), None);
+        let zero = super::StereoPeak {
+            left: 0.0,
+            right: 0.0,
+        };
+        meter.observe(Some(zero), 520);
+        assert_eq!(meter.take(1020), Some(zero));
+        meter.observe(Some(left), 1100);
+        assert_eq!(meter.take(1601), None);
+        meter.observe(Some(left), 1700);
+        meter.observe(Some(right), 2201);
+        assert_eq!(meter.take(2201), Some(right)); // Hidden HUD cannot collect a lifetime peak.
+    }
+
+    #[test]
+    fn stereo_peak_source_boundary_clears_a_delayed_old_drained_batch() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let ring = Arc::new(Mutex::new(SampleRing::new(48_000)));
+        let meter = Arc::new(Mutex::new(super::StereoWindow::new()));
+        ring.lock().unwrap().push_interleaved(&[0.75, 0.25]);
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let producer = {
+            let (ring, meter) = (ring.clone(), meter.clone());
+            std::thread::spawn(move || {
+                super::with_stereo_window(&ring, &meter, |ring, meter| {
+                    let mut samples = ring.take_stereo_samples();
+                    let peak = super::StereoPeak::prepare(&mut samples);
+                    drained_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                    meter.observe(peak, 100);
+                })
+            })
+        };
+        drained_rx.recv().unwrap();
+        let boundary = {
+            let (ring, meter) = (ring.clone(), meter.clone());
+            std::thread::spawn(move || {
+                super::with_stereo_window(&ring, &meter, |ring, meter| {
+                    ring.clear_pending();
+                    *meter = super::StereoWindow::new();
+                })
+            })
+        };
+        resume_tx.send(()).unwrap();
+        producer.join().unwrap();
+        boundary.join().unwrap();
+        assert_eq!(meter.lock().unwrap().take(101), None);
+        // A replacement's measured zero must not inherit the retired loud peak.
+        super::with_stereo_window(&ring, &meter, |ring, meter| {
+            ring.push_interleaved(&[0.0, 0.0]);
+            meter.observe(
+                super::StereoPeak::prepare(&mut ring.take_stereo_samples()),
+                110,
+            );
+        });
+        assert_eq!(meter.lock().unwrap().take(120).unwrap().max(), 0.0);
+        // Host helper coverage ends at these Android-owned adapters, checked as source strings.
+        let render = include_str!("render.rs");
+        let deck = include_str!("deck.rs");
+        assert!(render.contains("= with_stereo_window(|ring, meter|"));
+        assert!(deck.contains("crate::render::with_stereo_window(|ring, meter|"));
+        assert!(deck.contains("*meter = crate::engine::StereoWindow::new()"));
+        assert!(
+            deck.split("pub fn close()")
+                .nth(1)
+                .unwrap()
+                .contains("set_ring_active(false)")
+        );
+    }
+
+    #[test]
+    fn auto_gain_holds_dead_space_and_releases_only_sounding_frames() {
+        let mut gain = super::AutoGain::new(1.0);
+        gain.set_auto(true, 1.0);
+        for _ in 0..100 {
+            gain.update(0.8);
+        }
+        let (peak, effective) = (gain.peak, gain.effective);
+        for _ in 0..10_000 {
+            for silent in [0.0, 0.019999, -1.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(gain.update(silent), Some(effective));
+                assert_eq!(gain.peak, peak);
+            }
+        }
+        gain.update(0.02);
+        assert_eq!(gain.peak, peak * 0.999);
+        let expected = effective + ((0.92 / (peak * 0.999)) - effective) * 0.05;
+        assert!((gain.effective - expected).abs() < 1e-6);
+        gain.update(0.8);
+        assert_eq!(gain.peak, 0.8);
+    }
+
+    #[test]
+    fn auto_gain_only_current_new_item_resets_peak_without_jumping_gain() {
+        let mut gain = super::AutoGain::new(1.0);
+        gain.set_auto(true, 1.0);
+        gain.update(0.8);
+        let effective = gain.effective;
+        for (proof, current) in [(0, 0), (1, 2), (1, 0)] {
+            gain.new_local_item(proof, current);
+            assert_eq!(gain.peak, 0.8);
+        }
+        gain.set_auto(true, 1.0); // Repeated restore is not a track.
+        assert_eq!(gain.peak, 0.8);
+        gain.new_local_item(2, 2);
+        assert_eq!(gain.peak, 0.0);
+        assert_eq!(gain.effective, effective);
+        gain.update(0.25);
+        gain.new_local_item(2, 2); // Duplicate TrackStarted cannot re-reset.
+        assert_eq!(gain.peak, 0.25);
+        gain.new_local_item(2, 3); // Delayed old render command cannot reset a newer item.
+        assert_eq!(gain.peak, 0.25);
+        gain.new_local_item(3, 3);
+        assert_eq!(gain.peak, 0.0);
+        assert_eq!(gain.set_manual(25.0), 25.0);
+        assert_eq!(gain.set_manual(99.0), super::MANUAL_GAIN_MAX);
+        assert_eq!(gain.set_manual(0.01), super::MANUAL_GAIN_MIN);
+        assert_eq!(gain.set_manual(7.0), 7.0);
+        gain.set_auto(true, 7.0);
+        gain.update(0.0);
+        assert_eq!(gain.effective, 7.0); // Silence still holds the manual landing.
+        for _ in 0..10_000 {
+            gain.update(0.02);
+        }
+        assert!((gain.effective - 6.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn grid_angle_follows_the_local_mode() {
+        for mode in Mode::ALL {
+            let expected = if mode == Mode::Xy45 {
+                std::f32::consts::FRAC_PI_4
+            } else {
+                0.0
+            };
+            assert_eq!(super::grid_angle(mode), expected);
+        }
+        let compact =
+            |source: &str| -> String { source.chars().filter(|ch| !ch.is_whitespace()).collect() };
+        let render = compact(include_str!("render.rs"));
+        let assignment = "r.grid_angle=crate::engine::grid_angle(";
+        let angle = render.find(assignment).unwrap();
+        let flip = render.find("ifletSome(f)=flip.as_mut()").unwrap();
+        assert!(angle > flip);
+        assert!(render[flip..angle].contains("computer.mode=mode_from_index(f.pending_mode);"));
+        let arguments = render[angle..]
+            .split_once(';')
+            .unwrap()
+            .0
+            .strip_prefix(assignment)
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap()
+            .trim_end_matches(',');
+        assert_eq!(arguments, "computer.mode");
     }
 
     #[test]
@@ -378,68 +864,5 @@ mod tests {
         assert_eq!(ag.set_manual(2.4), 2.4);
         assert!(!ag.enabled());
         assert_eq!(ag.update(0.01), None);
-    }
-
-    // ---- geometry FX stage ----
-
-    const W: f32 = 1000.0;
-    const H: f32 = 1000.0;
-
-    fn radius(x: f32, y: f32) -> f32 {
-        let (u, v) = ((x - W / 2.0) / (W / 2.0), (y - H / 2.0) / (H / 2.0));
-        (u * u + v * v).sqrt()
-    }
-
-    #[test]
-    fn geom_fx_off_or_zero_amount_is_identity() {
-        let segs = vec![[100.0, 200.0, 300.0, 400.0, 0.8]];
-        assert_eq!(super::apply_geom_fx(&segs, W, H, 0, 1.0, 1.3, 0.5), segs);
-        assert_eq!(super::apply_geom_fx(&segs, W, H, 2, 0.0, 1.3, 0.5), segs);
-    }
-
-    #[test]
-    fn kaleido_replicates_dihedral_copies() {
-        let segs = vec![[600.0, 500.0, 700.0, 500.0, 1.0]];
-        let a = 0.999_f32; // n = 5 sectors -> 10 dihedral copies
-        let out = super::apply_geom_fx(&segs, W, H, 1, a, 0.0, 0.0);
-        assert_eq!(out.len(), 10);
-        let gain = (10.0_f32).powf(-0.6);
-        for seg in &out {
-            assert!((seg[4] - gain).abs() < 1e-5, "intensity {}", seg[4]);
-            assert!((radius(seg[0], seg[1]) - 0.2).abs() < 1e-4);
-            assert!((radius(seg[2], seg[3]) - 0.4).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn spin_quarter_turn_maps_axes() {
-        let segs = vec![[700.0, 500.0, 700.0, 500.0, 1.0]]; // (u,v) = (0.4, 0)
-        let out = super::apply_geom_fx(&segs, W, H, 2, 1.0, std::f32::consts::FRAC_PI_2, 0.0);
-        // phase = pi/2 rotates (0.4, 0) onto (0, 0.4) -> pixel (500, 700)
-        assert!((out[0][0] - 500.0).abs() < 1e-2, "x={}", out[0][0]);
-        assert!((out[0][1] - 700.0).abs() < 1e-2, "y={}", out[0][1]);
-    }
-
-    #[test]
-    fn tunnel_unit_circle_is_fixed() {
-        let a = 0.7_f32;
-        // On the unit circle (r=1) at theta=0: radius must be invariant.
-        let rim = vec![[1000.0, 500.0, 1000.0, 500.0, 1.0]];
-        let out = super::apply_geom_fx(&rim, W, H, 3, a, 0.0, 0.0);
-        assert!((radius(out[0][0], out[0][1]) - 1.0).abs() < 1e-4);
-        // The exact center maps to the ring mouth at 0.30*a.
-        let center = vec![[500.0, 500.0, 500.0, 500.0, 1.0]];
-        let out = super::apply_geom_fx(&center, W, H, 3, a, 0.0, 0.0);
-        assert!((radius(out[0][0], out[0][1]) - 0.30 * a).abs() < 1e-4);
-    }
-
-    #[test]
-    fn pulse_zoom_scales_radius_with_env() {
-        let a = 0.5_f32;
-        let e = 1.0_f32;
-        let segs = vec![[700.0, 500.0, 700.0, 500.0, 1.0]]; // r = 0.4
-        let out = super::apply_geom_fx(&segs, W, H, 4, a, 0.0, e);
-        let z = 1.0 + 0.6 * a * e;
-        assert!((radius(out[0][0], out[0][1]) - 0.4 * z).abs() < 1e-4);
     }
 }

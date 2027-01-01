@@ -4,19 +4,22 @@
 //! construction. Pause follows the desktop law: stop popping (backpressure freezes the
 //! decoder mid-sample); the stream keeps running with silence.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use oboe::{
-    AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamAsync,
-    AudioStreamBuilder, DataCallbackResult, Output, PerformanceMode, SharingMode, Stereo,
-    Usage,
+    AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamAsync, AudioStreamBuilder,
+    DataCallbackResult, Output, PerformanceMode, SharingMode, Stereo, Usage,
 };
 use phosphor_audio::playback::{
-    AudibleRing, PlayerCommand, PlayerConfig, PlayerSession, spawn_player,
+    AudibleRing, PlayerConfig, PlayerSession, spawn_player, validate_track,
 };
 use phosphor_audio::ring::SampleRing;
+
+use crate::deck_activation::DeckActivation;
+use crate::deck_close::close_session;
+use crate::deck_events::DeckTerminal;
 
 pub const RATE: u32 = 48_000;
 
@@ -33,14 +36,19 @@ pub static DECK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Capture/mic ingest (M4): Kotlin AudioRecord pushes ~10 ms interleaved-stereo chunks
 /// into the same ring the deck feeds — one seam, every source.
 pub fn push_capture(samples: &[f32]) {
+    #[cfg(debug_assertions)]
+    crate::click_tap::seen(samples);
     scope_ring().lock().unwrap().push_interleaved(samples);
 }
 
 pub fn set_ring_active(active: bool) {
-    if active {
-        scope_ring().lock().unwrap().clear_pending();
-    }
-    DECK_ACTIVE.store(active, Ordering::Relaxed);
+    crate::render::with_stereo_window(|ring, meter| {
+        if active {
+            ring.clear_pending();
+        }
+        *meter = crate::engine::StereoWindow::new();
+        DECK_ACTIVE.store(active, Ordering::Relaxed);
+    });
     log::info!("scope ring active: {active}");
 }
 
@@ -48,12 +56,21 @@ static DECK: Mutex<Option<Deck>> = Mutex::new(None);
 
 struct DeckOutput {
     audible: Arc<AudibleRing>,
-    paused: Arc<AtomicBool>,
+    activation: Arc<DeckActivation>,
+    terminal: Arc<DeckTerminal>,
     scratch: Vec<f32>,
 }
 
 impl AudioOutputCallback for DeckOutput {
     type FrameType = (f32, Stereo);
+
+    fn on_error_before_close(
+        &mut self,
+        _stream: &mut dyn AudioOutputStreamSafe,
+        _error: oboe::Error,
+    ) {
+        self.terminal.output_error();
+    }
 
     fn on_audio_ready(
         &mut self,
@@ -62,11 +79,9 @@ impl AudioOutputCallback for DeckOutput {
     ) -> DataCallbackResult {
         let need = frames.len() * 2;
         self.scratch.resize(need, 0.0);
-        let got = if self.paused.load(Ordering::Relaxed) {
-            0 // pause = don't pop; backpressure freezes the decoder (desktop law)
-        } else {
-            self.audible.pop_into(&mut self.scratch)
-        };
+        let got = self
+            .terminal
+            .pop_output(&self.audible, &self.activation, &mut self.scratch);
         self.scratch[got..need].fill(0.0);
         for (i, frame) in frames.iter_mut().enumerate() {
             frame.0 = self.scratch[2 * i];
@@ -78,10 +93,49 @@ impl AudioOutputCallback for DeckOutput {
 
 pub struct Deck {
     path: String,
+    open: crate::deck_events::LocalOpen,
     session: PlayerSession,
     stream: AudioStreamAsync<Output, DeckOutput>,
-    paused: Arc<AtomicBool>,
-    _events_rx: mpsc::Receiver<phosphor_audio::AudioEvent>,
+    activation: Arc<DeckActivation>,
+    terminal: Arc<DeckTerminal>,
+    events_rx: mpsc::Receiver<phosphor_audio::AudioEvent>,
+}
+
+impl crate::deck_events::EventSource for Deck {
+    fn events(&self) -> &mpsc::Receiver<phosphor_audio::AudioEvent> {
+        &self.events_rx
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn open_id(&self) -> u64 {
+        self.open.id
+    }
+
+    fn terminal(&self) -> &DeckTerminal {
+        &self.terminal
+    }
+}
+
+pub fn poll_event_json() -> Option<String> {
+    crate::deck_events::poll_event_json(&DECK)
+}
+
+pub fn open_identity() -> u64 {
+    DECK.lock().unwrap().as_ref().map_or(0, |deck| deck.open.id)
+}
+
+/// The render command must still belong to the currently published native open.
+pub(crate) fn with_published_open(id: u64, apply: impl FnOnce()) {
+    let guard = DECK.lock().unwrap();
+    if guard
+        .as_ref()
+        .is_some_and(|deck| deck.open.accepts(id) && deck.terminal.allows_item_confirmation())
+    {
+        apply();
+    }
 }
 
 // PlayerSession is channels+Arcs; the oboe stream handle is safe to move with the deck.
@@ -91,11 +145,30 @@ pub fn open(path: &str) -> Result<(), String> {
     open_at(path, 0.0)
 }
 
+pub fn validate(path: &str) -> Result<(), String> {
+    validate_track(Path::new(path))
+}
+
 pub fn open_at(path: &str, seek_seconds: f64) -> Result<(), String> {
+    open_at_state(path, seek_seconds, false, false)
+}
+
+pub fn prepare(path: &str) -> Result<(), String> {
+    open_at_state(path, 0.0, true, true)
+}
+
+fn open_at_state(
+    path: &str,
+    seek_seconds: f64,
+    initially_paused: bool,
+    prepared: bool,
+) -> Result<(), String> {
+    validate(path)?;
     close();
 
     let audible = AudibleRing::new(RATE);
-    let paused = Arc::new(AtomicBool::new(false));
+    let activation = Arc::new(DeckActivation::new(!prepared, initially_paused));
+    let terminal = Arc::new(DeckTerminal::default());
     let (events_tx, events_rx) = mpsc::channel();
 
     let config = PlayerConfig {
@@ -105,10 +178,20 @@ pub fn open_at(path: &str, seek_seconds: f64) -> Result<(), String> {
         vacuum: false,
         pipe_rate: RATE,
     };
-    let session = spawn_player(config, scope_ring().clone(), Some(audible.clone()), events_tx);
+    let mut session = spawn_player(
+        config,
+        scope_ring().clone(),
+        Some(audible.clone()),
+        events_tx,
+    );
 
-    let callback = DeckOutput { audible, paused: paused.clone(), scratch: Vec::new() };
-    let mut stream = AudioStreamBuilder::default()
+    let callback = DeckOutput {
+        audible,
+        activation: activation.clone(),
+        terminal: terminal.clone(),
+        scratch: Vec::new(),
+    };
+    let stream = AudioStreamBuilder::default()
         .set_performance_mode(PerformanceMode::LowLatency)
         .set_sharing_mode(SharingMode::Shared)
         .set_usage(Usage::Media)
@@ -116,40 +199,81 @@ pub fn open_at(path: &str, seek_seconds: f64) -> Result<(), String> {
         .set_format::<f32>()
         .set_channel_count::<Stereo>()
         .set_callback(callback)
-        .open_stream()
-        .map_err(|e| format!("oboe open: {e}"))?;
-    stream.start().map_err(|e| format!("oboe start: {e}"))?;
+        .open_stream();
+    let mut stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            close_session(&mut session, || {});
+            return Err(format!("oboe open: {error}"));
+        }
+    };
+    if let Err(error) = stream.start() {
+        close_session(&mut session, || {
+            let _ = stream.stop();
+        });
+        return Err(format!("oboe start: {error}"));
+    }
 
-    scope_ring().lock().unwrap().clear_pending();
-    DECK_ACTIVE.store(true, Ordering::Relaxed);
-    *DECK.lock().unwrap() =
-        Some(Deck { path: path.to_owned(), session, stream, paused, _events_rx: events_rx });
+    crate::render::with_stereo_window(|ring, meter| {
+        ring.clear_pending();
+        *meter = crate::engine::StereoWindow::new();
+        DECK_ACTIVE.store(!prepared, Ordering::Relaxed);
+    });
+    *DECK.lock().unwrap() = Some(Deck {
+        path: path.to_owned(),
+        open: crate::deck_events::LocalOpen::new(!prepared),
+        session,
+        stream,
+        activation,
+        terminal,
+        events_rx,
+    });
     log::info!("deck open: {path} @ {seek_seconds}s");
     Ok(())
 }
 
 pub fn set_paused(paused: bool) {
     if let Some(deck) = DECK.lock().unwrap().as_ref() {
-        deck.paused.store(paused, Ordering::Relaxed);
+        deck.activation.set_paused(paused);
         log::info!("deck paused: {paused}");
     }
 }
 
+pub fn publish(paused: bool) {
+    if let Some(deck) = DECK.lock().unwrap().as_mut() {
+        deck.open.publish();
+        deck.activation.publish(paused);
+        DECK_ACTIVE.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn seek_ms(ms: u64) -> Result<(), String> {
+    seek_at_state(ms, false)
+}
+
+pub fn prepare_seek_ms(ms: u64) -> Result<(), String> {
+    seek_at_state(ms, true)
+}
+
+fn seek_at_state(ms: u64, prepare: bool) -> Result<(), String> {
     let (path, was_paused) = {
         let guard = DECK.lock().unwrap();
-        let Some(deck) = guard.as_ref() else { return Err("no deck loaded".into()) };
-        (deck.path.clone(), deck.paused.load(Ordering::Relaxed))
+        let Some(deck) = guard.as_ref() else {
+            return Err("no deck loaded".into());
+        };
+        (deck.path.clone(), !deck.activation.playing())
     };
     // The desktop seeks by restarting decode at the offset; same here.
-    open_at(&path, ms as f64 / 1000.0)?;
-    set_paused(was_paused);
+    open_at_state(&path, ms as f64 / 1000.0, prepare || was_paused, prepare)?;
+    set_paused(prepare || was_paused);
     Ok(())
 }
 
 pub fn metadata_json() -> String {
     let guard = DECK.lock().unwrap();
-    let Some(deck) = guard.as_ref() else { return "{}".into() };
+    let Some(deck) = guard.as_ref() else {
+        return "{}".into();
+    };
     let meta = deck.session.shared.current_metadata.lock().unwrap().clone();
     serde_json::json!({
         "path": deck.path,
@@ -171,11 +295,12 @@ pub fn cover_art() -> Option<Vec<u8>> {
 /// Returns the new playing state (true = playing).
 pub fn toggle() -> bool {
     let guard = DECK.lock().unwrap();
-    let Some(deck) = guard.as_ref() else { return false };
-    let now_paused = !deck.paused.load(Ordering::Relaxed);
-    deck.paused.store(now_paused, Ordering::Relaxed);
-    log::info!("deck paused: {now_paused}");
-    !now_paused
+    let Some(deck) = guard.as_ref() else {
+        return false;
+    };
+    let playing = deck.activation.toggle();
+    log::info!("deck playing: {playing}");
+    playing
 }
 
 pub fn position_micros() -> u64 {
@@ -187,12 +312,11 @@ pub fn position_micros() -> u64 {
 }
 
 pub fn close() {
-    if let Some(mut deck) = DECK.lock().unwrap().take() {
-        let _ = deck.session.control.send(PlayerCommand::Stop);
-        let _ = deck.stream.stop();
-        if let Some(t) = deck.session.thread.take() {
-            let _ = t.join();
-        }
+    let deck = { DECK.lock().unwrap().take() };
+    if let Some(mut deck) = deck {
+        close_session(&mut deck.session, || {
+            let _ = deck.stream.stop();
+        });
     }
-    DECK_ACTIVE.store(false, Ordering::Relaxed);
+    set_ring_active(false);
 }

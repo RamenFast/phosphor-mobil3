@@ -1,6 +1,7 @@
 package dev.phosphor.mobil3.ui
 
 import android.content.res.Configuration
+import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -16,64 +17,188 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.util.VelocityTrackerAddPointsFix
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.phosphor.mobil3.PhosphorNative
+import dev.phosphor.mobil3.AcceptanceTrace
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
+
+/** Layout handles stay at this boundary. The arbiter sees only root-space numbers. */
+internal class StageGeometry {
+    var root: LayoutCoordinates? = null
+    var stage: LayoutCoordinates? = null
+    val bounds = StageChromeBounds()
+    class Measurement { var coordinates: LayoutCoordinates? = null }
+    private val cards = arrayOfNulls<Measurement>(StageChromeBounds.Card.entries.size)
+
+    fun rootBounds(): Rect? = root?.takeIf { it.isAttached }?.let {
+        Rect(0f, 0f, it.size.width.toFloat(), it.size.height.toFloat())
+    }
+
+    fun position(coordinates: LayoutCoordinates?, point: Offset): Offset? {
+        val reference = root?.takeIf { it.isAttached } ?: return null
+        val source = coordinates?.takeIf { it.isAttached } ?: return null
+        return reference.localPositionOf(source, point)
+    }
+
+    fun mount(card: StageChromeBounds.Card, measurement: Measurement) {
+        cards[card.ordinal] = measurement
+        bounds.mount(card, measurement, SystemClock.uptimeMillis())
+    }
+
+    fun sample(card: StageChromeBounds.Card, measurement: Measurement, now: Long) {
+        val coordinates = measurement.coordinates?.takeIf { it.isAttached } ?: return
+        val w = coordinates.size.width.toFloat()
+        val h = coordinates.size.height.toFloat()
+        val corners = listOf(Offset.Zero, Offset(w, 0f), Offset(w, h), Offset(0f, h))
+            .map { position(coordinates, it) ?: return }
+        bounds.sample(card, measurement, Rect(
+            corners.minOf { it.x }, corners.minOf { it.y },
+            corners.maxOf { it.x }, corners.maxOf { it.y },
+        ), now)
+    }
+
+    fun refresh(now: Long) {
+        StageChromeBounds.Card.entries.forEach { card ->
+            cards[card.ordinal]?.let { sample(card, it, now) }
+        }
+    }
+
+    fun dismiss(card: StageChromeBounds.Card, measurement: Measurement) {
+        val now = SystemClock.uptimeMillis()
+        sample(card, measurement, now)
+        bounds.dismiss(card, measurement, now)
+        measurement.coordinates = null
+        if (cards[card.ordinal] === measurement) cards[card.ordinal] = null
+    }
+}
+
+internal val LocalStageGeometry = compositionLocalOf<StageGeometry?> { null }
+
+/** Samples layer-only motion during its existing transition, including final placement. */
+@Composable
+internal fun Modifier.stageChromeBounds(
+    card: StageChromeBounds.Card,
+    moving: Boolean,
+    motionValue: Any? = null,
+): Modifier {
+    val geometry = LocalStageGeometry.current ?: return this
+    val measurement = remember(geometry, card) { StageGeometry.Measurement() }
+    val currentMoving by rememberUpdatedState(moving)
+    DisposableEffect(geometry, measurement) {
+        geometry.mount(card, measurement)
+        onDispose { geometry.dismiss(card, measurement) }
+    }
+    SideEffect { geometry.bounds.motion(card, measurement, moving, SystemClock.uptimeMillis()) }
+    LaunchedEffect(geometry, measurement, moving, motionValue) {
+        do {
+            withFrameNanos { geometry.sample(card, measurement, SystemClock.uptimeMillis()) }
+        } while (currentMoving)
+        // Frame callbacks precede layout. One more frame reads the final applied layer.
+        withFrameNanos { geometry.sample(card, measurement, SystemClock.uptimeMillis()) }
+    }
+    return onGloballyPositioned {
+        measurement.coordinates = it
+        geometry.sample(card, measurement, SystemClock.uptimeMillis())
+    }
+}
 
 // What the chrome can ask the host to do. Keeps Compose free of Android service plumbing.
 interface ScopeActions {
     fun togglePlay()
     fun openFile()
+    fun exportSettings()
+    fun importSettings()
     fun startMic()
     fun startCapture()
+    fun startStandardCapture() {}
+    fun setRootCapture(enabled: Boolean) {}
+    fun openRootManager() {}
     fun stopLive()
     fun captureConsentNeeded(): Boolean
     fun next()
     fun prev()
+    /** Capture only: bring the app that is playing to the front. */
+    fun openCapturePlayer() {}
+    /** The loudest frame energy since the last call; the zoom dial reads it while it is up. */
+    fun dialLevel(): Float = 0f
+    /**
+     * The same measure for the bar, read once a frame while the bar is up. A host with no
+     * ear answers [BarSignal.UNHEARD], and the bar is then simply lit while sound flows.
+     */
+    fun barLevel(): Float = BarSignal.UNHEARD
+
+    /** The zoom the beam is drawn at this frame, auto-gain and all. */
+    fun gainNow(): Float = 1f
     fun seekTo(ms: Long)
-    fun startRemote()
     fun setMode(index: Int)
     fun setBeam(index: Int)
+    fun tapLightRandom()
+    fun setCaptureOnStartup(on: Boolean)
     fun setFps(value: Int)
     fun setOversample(n: Int)
     fun setRoom(room: Palette)
     fun setFocus(focus: Float)
     fun setCustomBeam(colors: List<androidx.compose.ui.graphics.Color>, count: Int)
     fun setBeamCycle(seconds: Float, perTrack: Boolean)
+    fun setCycleOn(on: Boolean)
     fun setBeamEnergy(e: Float)
     fun setGlow(g: Float)
     fun tapBeamRandom()
     fun setBeamRandomRange(lo: Float, hi: Float)
     fun tapGlowRandom()
     fun setGlowRandomRange(lo: Float, hi: Float)
-    fun setGeomFx(kind: Int)
-    fun setGeomAmount(v: Float)
     fun setGrid(on: Boolean)
+    fun setGridData(on: Boolean)
+    fun setScopeBorder(mode: Int)
+    fun setSongBorder(mode: Int)
+    fun setScopeBorderColor(rgb: Int, done: Boolean)
+    fun setSongBorderColor(rgb: Int, done: Boolean)
+    fun setGridDataMode(mode: Int)
+    fun setChannelMarks(on: Boolean)
     fun setGainAuto(on: Boolean)
     fun setViewLock(on: Boolean)
     fun setHudMode(mode: Int)
     fun setFullscreen(on: Boolean)
+    fun setFixedBrightness(on: Boolean)
+    fun setFixedBrightnessLevel(level: Float)
+    fun setHdrBeam(on: Boolean)
+    fun setHdrBoost(boost: Float)
+    fun setLingerBackground(on: Boolean)
+    fun setControlsAlwaysVisible(on: Boolean)
+    fun setPipAutoEnter(on: Boolean)
+    fun enterPictureInPicture()
+    fun setDoubleTapPlayback(on: Boolean)
+    fun setTrackTime(on: Boolean)
+    fun setTrackTimeOpen(on: Boolean)
     fun openCaptureMetadataSettings()
     fun openLink(url: String)
     fun markBestiaryFound()
@@ -82,30 +207,17 @@ interface ScopeActions {
     fun isUiPlacementLocked(): Boolean
     fun lockedUiLandscape(): Boolean
     fun setUiPlacementLocked(locked: Boolean)
-    fun setRemoteLatencyMode(mode: Int)
-    fun setRemoteNetworkMode(mode: Int)
-    fun remoteHosts(): List<Pair<String, Pair<String, Int>>>
-    fun startRemoteHost(label: String, host: String, port: Int)
-    fun setRemoteStreams(audio: Boolean, geometry: Boolean)
-    fun disconnectRemote()
     fun epilepsyAcknowledged(): Boolean
     fun ackEpilepsy()
     fun setGainAbsolute(g: Float)
-    fun orbitBy(dyaw: Float, dpitch: Float)
-    fun dollyBy(delta: Float)
     fun openFolder()
     fun jumpToQueue(index: Int)
-    fun volumeFrac(): Float
-    fun setVolume(frac: Float)
     fun makeSurface(): SurfaceView
 }
 
 @Composable
 fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean) {
-    // ── The 240 ms whole-chrome crossfade (spec §2.6): switching rooms lerps
-    // every palette slot from what was ON SCREEN to the destination; the
-    // discrete RoomStyle flips at the midpoint. Beam-breathing updates (same
-    // room id) pass straight through un-animated.
+    // Room changes crossfade palette slots; beam-color updates within one room stay immediate.
     val target = state.room
     var fromRoom by remember { mutableStateOf(target) }
     var lastShown by remember { mutableStateOf(target) }
@@ -124,105 +236,86 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
     val t = fade.value
     val p = if (t >= 1f) target else fromRoom.lerpTo(target, smoothstep(t))
     SideEffect { lastShown = p }
-    val style = (if (t >= 0.5f) target else fromRoom).style.overridden(state.styleOverride)
+    val style = (if (t >= 0.5f) target else fromRoom).style
     val view = LocalView.current
     val density = LocalDensity.current
     val actualLandscape =
         LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val scopeLocked = actions.isScopeRotationLocked()
-    val uiLocked = actions.isUiPlacementLocked()
-    // Ben's ask #3 — NEW mode (scope locked + UI follow): the Activity is pinned
-    // (scope must not rotate) but the WHOLE chrome overlay rotates to gravity via a
-    // container-scale uprightRotate. In every other mode the chrome does not rotate.
-    val chromeQuadrant = if (scopeLocked && !uiLocked) state.chromeQuadrant else 0
-    // The chrome's layout profile follows the EFFECTIVE chrome orientation: activity
-    // orientation ⊕ container quadrant. An odd chrome rotation flips portrait↔landscape,
-    // so a landscape-held (but portrait-pinned) phone gets the landscape chrome inside
-    // the rotated container. UI-locked freezes the profile at its captured orientation.
-    val chromeLandscape = when {
-        uiLocked -> actions.lockedUiLandscape()
-        chromeQuadrant % 2 != 0 -> !actualLandscape
-        else -> actualLandscape
-    }
+    // Saved choices may change during import while Android holds the presentation.
+    val rotation = state.rotationPresentation
+    val uiLocked = rotation.uiPlacementLocked
+    val chromeQuadrant = rotation.chromeQuadrant
+    // Android may ignore an orientation request. Layout follows the observed frame.
+    val chromeLandscape = RotationDetent.chromeLandscape(rotation, actualLandscape)
+    // A flick on turned content is measured in the content's own space, so SETTINGS
+    // coasts the way the finger went. Upright, Compose's own reading stays as it ships.
+    val contentTurned = RotationDetent.contentTurned(chromeQuadrant, uiLocked, state.uprightQuadrant)
+    SideEffect { readFlicksInContentSpace(contentTurned) }
     var consoleVisible by remember { mutableStateOf(true) }
-    var sheet by remember { mutableStateOf(Sheet.NONE) }
-    var manualFrom by remember { mutableStateOf(Sheet.SETTINGS) } // where MANUAL returns to
-    var overflowComposed by remember { mutableStateOf(false) }
-    var overflowTargetOpen by remember { mutableStateOf(false) }
-    var overflowPendingSheet by remember { mutableStateOf(Sheet.NONE) }
+    val consoleShown = ControlsVisibilityPolicy.visible(consoleVisible, state.controlsAlwaysVisible)
+    LaunchedEffect(state.controlsAlwaysVisible) {
+        if (state.controlsAlwaysVisible) consoleVisible = true
+    }
+    // A key's room keeps the bar up under it, and the same key closes it.
+    var keyRoom by remember { mutableStateOf(KeyRoom.NONE) }
+    var keyRoomClose by remember { mutableIntStateOf(0) }
+    val barLink = remember { BarLink() }
+    // The bar comes and goes; the place in a long title stays.
+    val titleScroll = remember { TitleScroll() }
     var settingsPullActive by remember { mutableStateOf(false) }
-    var bottomEdgePullActive by remember { mutableStateOf(false) }
-    var rootHeightPx by remember { mutableStateOf(0) }
-    var consoleHeightPx by remember { mutableStateOf(0) }
+    var rootHeightPx by remember { mutableIntStateOf(0) }
+    var consoleHeightPx by remember { mutableIntStateOf(0) }
     var focusValue by remember { mutableFloatStateOf(0.3f) }
+    // The settings glass outlives its room, so the faders key brings back the door that was open.
+    val settingsGlass = remember { DoorGlassState() }
+    val glassCover = remember { GlassCover() }
     val ribbon = remember { RibbonState() }
-    val bloomScope = rememberCoroutineScope()
-    val bloom = remember(bloomScope) { BloomPullState(bloomScope) }
-    val settingsReveal = remember(bloomScope) { PullRevealState(bloomScope) }
-    val overflowReveal = remember(bloomScope) { PullRevealState(bloomScope) }
-    val overflowGestureActive = remember { mutableStateOf(false) }
+    // The dial's figure is the measured zoom whenever no finger is setting it.
+    LaunchedEffect(state.gain, state.autoGain, ribbon.zoomHeld) {
+        if (ZoomDialMath.follows(ribbon.zoomHeld, state.autoGain)) ribbon.zoom = state.gain
+    }
+    // With double-tap armed the bar answers a tap only once the second tap's chance is over.
+    val tapAnswerMs = if (state.doubleTapPlayback) LocalViewConfiguration.current.doubleTapTimeoutMillis else 0L
+    SideEffect { ribbon.tapAnswerMs = tapAnswerMs }
+    val stageGeometry = remember { StageGeometry() }
+    val currentActions by rememberUpdatedState(actions)
+    val revealScope = rememberCoroutineScope()
+    val settingsReveal = remember(revealScope) { PullRevealState(revealScope) }
     val currentStyle = rememberUpdatedState(style)
     val currentReduced = rememberUpdatedState(reduced)
     val flickVelocityPx = with(density) { Dim.chromeFlickVelocity.toPx() }
-    val popoutTravelPx = with(density) { Dim.popoutPullTravel.toPx() }
 
-    // The Compose side continuously commands NEW beam energy. The renderer deposits that
-    // energy into its real flash/glow textures, so release naturally leaves the P7 layers
-    // to decay instead of fading a chrome overlay.
-    LaunchedEffect(bloom, style.motion) {
-        snapshotFlow { bloom.enginePull(style.motion) }
-            .distinctUntilChanged()
-            .collect { PhosphorNative.setBloomPull(it) }
-    }
-    DisposableEffect(bloom) {
-        onDispose { PhosphorNative.setBloomPull(0f) }
+    // Predictive back peels one layer at a time: a key's room (its own handler) → console → system.
+    BackHandler(enabled = consoleShown && !state.controlsAlwaysVisible) {
+        consoleVisible = ControlsVisibilityPolicy.afterHide(state.controlsAlwaysVisible)
     }
 
-    val finishOverflowClosed = {
-        overflowComposed = false
-        overflowTargetOpen = false
-        val next = overflowPendingSheet
-        overflowPendingSheet = Sheet.NONE
-        if (next != Sheet.NONE) sheet = next
-    }
-    val closeOverflow: (Sheet) -> Unit = { next ->
-        overflowPendingSheet = next
-        overflowTargetOpen = false
-        overflowReveal.settleTo(false, style, reduced) { open ->
-            if (!open) finishOverflowClosed()
-        }
-    }
-    val openOverflow = {
-        if (sheet == Sheet.NONE) {
-            overflowPendingSheet = Sheet.NONE
-            overflowComposed = true
-            overflowTargetOpen = true
-            overflowReveal.setTravelPx(popoutTravelPx)
-            overflowReveal.settleTo(true, style, reduced)
-        }
-    }
-
-    // Predictive back peels one layer at a time: popout → sheet → console → system.
-    BackHandler(enabled = overflowComposed) { closeOverflow(Sheet.NONE) }
-    BackHandler(enabled = !overflowComposed && sheet != Sheet.NONE) { sheet = Sheet.NONE }
-    BackHandler(enabled = !overflowComposed && sheet == Sheet.NONE && consoleVisible) {
-        consoleVisible = false
-    }
-
-    // Console auto-hides after 4 s of no interaction (burn-in + clean stage).
-    LaunchedEffect(consoleVisible, sheet, overflowComposed) {
-        if (consoleVisible && sheet == Sheet.NONE && !overflowComposed) {
+    // Console auto-hides 4 s after the last finger leaves it (burn-in + clean stage). A
+    // finger resting on the bar holds it up, so a long scrub is never cut off under the thumb.
+    // A key's room standing open holds it up too: the key that closes the room is on the bar.
+    var barHeld by remember { mutableStateOf(false) }
+    LaunchedEffect(consoleShown, keyRoom, barHeld, state.controlsVisibilityRevision) {
+        val revision = state.controlsVisibilityRevision
+        if (ControlsVisibilityPolicy.countsDown(
+                consoleShown, keyRoom != KeyRoom.NONE, barHeld, state.controlsAlwaysVisible,
+            )) {
             delay(4000)
-            consoleVisible = false
+            if (ControlsVisibilityPolicy.timeoutCanHide(
+                    state.controlsAlwaysVisible, revision, state.controlsVisibilityRevision,
+                )) consoleVisible = ControlsVisibilityPolicy.afterHide(state.controlsAlwaysVisible)
         }
     }
 
     val sheetActions = remember(actions) {
         object : SheetActions {
             override fun openFile() = actions.openFile()
+            override fun exportSettings() = actions.exportSettings()
+            override fun importSettings() = actions.importSettings()
             override fun startMic() = actions.startMic()
             override fun startCapture() = actions.startCapture()
-            override fun startRemote() = actions.startRemote()
+            override fun startStandardCapture() = actions.startStandardCapture()
+            override fun setRootCapture(enabled: Boolean) = actions.setRootCapture(enabled)
+            override fun openRootManager() = actions.openRootManager()
             override fun stopLive() = actions.stopLive()
             override fun captureConsentNeeded() = actions.captureConsentNeeded()
             override fun setFps(value: Int) = actions.setFps(value)
@@ -239,8 +332,25 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
             override fun setGlowRandomRange(lo: Float, hi: Float) =
                 actions.setGlowRandomRange(lo, hi)
             override fun setGrid(on: Boolean) = actions.setGrid(on)
+            override fun setGridData(on: Boolean) = actions.setGridData(on)
+            override fun setScopeBorder(mode: Int) = actions.setScopeBorder(mode)
+            override fun setSongBorder(mode: Int) = actions.setSongBorder(mode)
+            override fun setScopeBorderColor(rgb: Int, done: Boolean) = actions.setScopeBorderColor(rgb, done)
+            override fun setSongBorderColor(rgb: Int, done: Boolean) = actions.setSongBorderColor(rgb, done)
+            override fun setGridDataMode(mode: Int) = actions.setGridDataMode(mode)
+            override fun setChannelMarks(on: Boolean) = actions.setChannelMarks(on)
             override fun setHudMode(mode: Int) = actions.setHudMode(mode)
             override fun setFullscreen(on: Boolean) = actions.setFullscreen(on)
+            override fun setFixedBrightness(on: Boolean) = actions.setFixedBrightness(on)
+            override fun setFixedBrightnessLevel(level: Float) = actions.setFixedBrightnessLevel(level)
+            override fun setHdrBeam(on: Boolean) = actions.setHdrBeam(on)
+            override fun setHdrBoost(boost: Float) = actions.setHdrBoost(boost)
+            override fun setLingerBackground(on: Boolean) = actions.setLingerBackground(on)
+            override fun setControlsAlwaysVisible(on: Boolean) = actions.setControlsAlwaysVisible(on)
+            override fun setPipAutoEnter(on: Boolean) = actions.setPipAutoEnter(on)
+            override fun enterPictureInPicture() = actions.enterPictureInPicture()
+            override fun setDoubleTapPlayback(on: Boolean) = actions.setDoubleTapPlayback(on)
+            override fun setTrackTime(on: Boolean) = actions.setTrackTime(on)
             override fun openCaptureMetadataSettings() = actions.openCaptureMetadataSettings()
             override fun isScopeRotationLocked() = actions.isScopeRotationLocked()
             override fun setScopeRotationLocked(locked: Boolean) =
@@ -248,39 +358,33 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
             override fun isUiPlacementLocked() = actions.isUiPlacementLocked()
             override fun setUiPlacementLocked(locked: Boolean) =
                 actions.setUiPlacementLocked(locked)
-            override fun setRemoteLatencyMode(mode: Int) = actions.setRemoteLatencyMode(mode)
-            override fun setRemoteNetworkMode(mode: Int) = actions.setRemoteNetworkMode(mode)
-            override fun openRoom() { }
+            override fun setRoom(room: Palette) = actions.setRoom(room)
             override fun openLight() { }
-            override fun openManual() { }
+            override fun markBestiaryFound() = actions.markBestiaryFound()
             override fun openLink(url: String) = actions.openLink(url)
-            override fun remoteHosts() = actions.remoteHosts()
-            override fun startRemoteHost(label: String, host: String, port: Int) =
-                actions.startRemoteHost(label, host, port)
-            override fun setRemoteStreams(audio: Boolean, geometry: Boolean) =
-                actions.setRemoteStreams(audio, geometry)
-            override fun disconnectRemote() = actions.disconnectRemote()
             override fun openFolder() = actions.openFolder()
+            override fun jumpToQueue(index: Int) = actions.jumpToQueue(index)
         }
     }
 
     // Stable gesture hosts survive the recomposition triggered by beginning a pull.
-    // Their dynamic room/reduced values come through remembered state holders.
+    // Their current style, motion setting and applied frame use updated state holders.
     val settingsPullHost = remember(settingsReveal) {
         object : PullGestureHost {
             private var ignored = false
 
             override fun begin() {
-                ignored = currentReduced.value || sheet != Sheet.NONE || overflowComposed ||
-                    overflowGestureActive.value
+                // The glass already standing has nothing to be pulled up.
+                ignored = currentReduced.value || keyRoom == KeyRoom.SETTINGS
                 if (ignored) return
+                // The glass rises from behind the plate along the chrome's own height. Its pane
+                // gives the true travel as soon as it is measured.
                 settingsReveal.setTravelPx(
-                    if (rootHeightPx > 0) rootHeightPx * 0.82f
-                    else with(density) { 560.dp.toPx() }
+                    if (rootHeightPx > 0) rootHeightPx * 0.82f else with(density) { 560.dp.toPx() }
                 )
                 settingsReveal.begin(resetClosed = true)
                 settingsPullActive = true
-                sheet = Sheet.SETTINGS
+                keyRoom = KeyRoom.SETTINGS
             }
 
             override fun dragBy(upwardDeltaPx: Float) {
@@ -296,7 +400,7 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
                     currentReduced.value,
                 ) { open ->
                     settingsPullActive = false
-                    if (!open) sheet = Sheet.NONE
+                    if (!open && keyRoom == KeyRoom.SETTINGS) keyRoom = KeyRoom.NONE
                 }
             }
 
@@ -306,76 +410,45 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
                     false, currentStyle.value, currentReduced.value,
                 ) {
                     settingsPullActive = false
-                    sheet = Sheet.NONE
+                    if (keyRoom == KeyRoom.SETTINGS) keyRoom = KeyRoom.NONE
                 }
             }
         }
     }
-    val overflowPullHost = remember(overflowReveal) {
-        object : PullGestureHost {
-            private var ignored = false
-
-            override fun begin() {
-                ignored = sheet != Sheet.NONE
-                if (ignored) return
-                overflowGestureActive.value = true
-                val startsClosed = !overflowComposed
-                overflowPendingSheet = Sheet.NONE
-                overflowComposed = true
-                overflowTargetOpen = true
-                overflowReveal.setTravelPx(popoutTravelPx)
-                overflowReveal.begin(resetClosed = startsClosed)
-            }
-
-            override fun dragBy(upwardDeltaPx: Float) {
-                if (!ignored) overflowReveal.dragBy(upwardDeltaPx)
-            }
-
-            override fun release(verticalVelocityPxPerSecond: Float) {
-                overflowGestureActive.value = false
-                if (ignored) return
-                overflowReveal.settleFromRelease(
-                    verticalVelocityPxPerSecond,
-                    flickVelocityPx,
-                    currentStyle.value,
-                    currentReduced.value,
-                ) { open ->
-                    overflowTargetOpen = open
-                    if (!open) finishOverflowClosed()
-                }
-            }
-
-            override fun cancel() {
-                overflowGestureActive.value = false
-                if (ignored) return
-                overflowTargetOpen = false
-                overflowReveal.settleTo(
-                    false, currentStyle.value, currentReduced.value,
-                ) { open -> if (!open) finishOverflowClosed() }
-            }
-        }
-    }
-
     CompositionLocalProvider(
         LocalReducedMotion provides reduced,
         LocalRoomStyle provides style,
-        LocalBloomPull provides bloom,
         LocalChromeLandscape provides chromeLandscape,
         LocalUiUpright provides state.uprightQuadrant,
+        LocalStageGeometry provides stageGeometry,
+        LocalGlassCover provides glassCover,
+        LocalBarsHidden provides (state.fullscreen && !state.sharedScreen),
     ) {
-        Box(Modifier.fillMaxSize()) {
+        KeepHearingInsets()
+        Box(Modifier.fillMaxSize().onGloballyPositioned { stageGeometry.root = it }) {
             // Layer 0: the scope, full-bleed under everything. NEVER rotated by the
             // chrome container — the SurfaceView owns its own beam-rotation verb.
             AndroidView(factory = { actions.makeSurface() }, modifier = Modifier.fillMaxSize())
 
-            // PiP is pure scope — zero chrome (spec §3).
+            // Picture-in-picture shows only the scope.
             if (state.pip) return@Box
 
-          // The chrome overlay — band, console, popout, sheets, ribbon, stage — as one
+            // Layer 0¼: the LEFT · RIGHT marks, in the scope's own space like the scope itself.
+            ChannelMarksOverlay(state, p)
+
+            // And its border: how far any sound can reach, and how far this song has.
+            val dialRides = ZoomDialMath.rides(
+                consoleShown, state.controlsAlwaysVisible,
+                keyRoom != KeyRoom.NONE,
+            )
+            ScopeBorderOverlay(state, zooming = ribbon.zoomVisible, rides = dialRides, gain = actions::gainNow)
+
+          // The chrome overlay — band, console, ribbon, stage — as one
           // unit. In the NEW mode it rotates to gravity around the pinned scope; the
           // custom layout swaps constraints on odd quadrants so the chrome lays out in
           // the transposed frame and pointer input stays correctly transformed. rootHeightPx
           // is measured INSIDE the container, so the settings pull travels in chrome space.
+          CompositionLocalProvider(LocalChromeInsetQuadrant provides chromeQuadrant) {
           Box(Modifier.fillMaxSize().uprightRotate(chromeQuadrant)) {
             Box(
                 Modifier
@@ -384,114 +457,114 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
             ) {
             // Layer 0.5: the stage — gesture arbiter (drags/pinches) + tap layer.
             // Sits BELOW the console so console controls win hit-testing in their bounds.
-            if (sheet == Sheet.NONE || bottomEdgePullActive) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .stageGestures(
-                            remember(actions, state, bloom, style.motion, reduced) {
-                                object : StageGestureHost {
-                                    private var edgeTravelPx = 0f
-                                    private var settingsHandedOff = false
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { stageGeometry.stage = it }
+                    .stageGestures(
+                        remember(actions, state, style.motion, reduced) {
+                            object : StageGestureHost {
+                                private var edgeTravelPx = 0f
+                                private var settingsHandedOff = false
 
-                                    override fun currentGain() = state.gain
-                                    override fun setGainAbsolute(g: Float) = actions.setGainAbsolute(g)
-                                    // Only the explicit VIEW LOCK refuses gestures. A pinch
-                                    // while AUTO-GAIN is armed is a manual takeover — the
-                                    // setGainAbsolute path below disarms auto, same as the
-                                    // GAIN rule in SETTINGS (Ben's ×2: "working too well").
-                                    override fun gainLocked() = state.viewLock
-                                    override fun gainAutoArmed() = state.autoGain
-                                    override fun orbitBy(dyaw: Float, dpitch: Float) =
-                                        actions.orbitBy(dyaw, dpitch)
-                                    override fun dollyBy(delta: Float) = actions.dollyBy(delta)
-                                    override fun is3d() = state.mode3d
-                                    override fun modeStep(delta: Int) =
-                                        actions.setMode((state.modeIndex + delta + 11) % 11)
-                                    override fun currentGlow() = state.glow
-                                    override fun setGlowAbsolute(g: Float) = actions.setGlow(g)
-                                    // The console owns its upward swipe while visible. Once it
-                                    // settles away, only a one-finger pull born in the physical
-                                    // bottom band may summon it (with the same bloom); gain/orbit
-                                    // keep every other clearly classified stage drag.
-                                    override fun bottomPullArmed() =
-                                        !consoleVisible && !overflowComposed
-                                    override fun beginBottomChromePull(resistancePx: Float) {
-                                        edgeTravelPx = 0f
-                                        settingsHandedOff = false
-                                        bottomEdgePullActive = true
-                                        consoleVisible = true
-                                        bloom.begin(resistancePx)
-                                    }
-                                    override fun dragBottomChromePull(
-                                        upwardDeltaPx: Float,
-                                        resistancePx: Float,
-                                    ) {
-                                        val delta = upwardDeltaPx.coerceAtLeast(-edgeTravelPx)
-                                        edgeTravelPx = (edgeTravelPx + delta).coerceAtLeast(0f)
-                                        bloom.dragBy(delta, resistancePx, style.motion)
-                                        val handoffAt = maxOf(
-                                            consoleHeightPx * 0.72f,
-                                            with(density) { 96.dp.toPx() },
-                                        )
-                                        if (!settingsHandedOff && edgeTravelPx >= handoffAt) {
-                                            settingsHandedOff = true
-                                            if (currentReduced.value) {
-                                                sheet = Sheet.SETTINGS
-                                            } else {
-                                                settingsPullHost.begin()
-                                                settingsPullHost.dragBy(edgeTravelPx - handoffAt)
-                                            }
-                                        } else if (settingsHandedOff && !currentReduced.value) {
-                                            settingsPullHost.dragBy(delta)
+                                override fun physicalPosition(local: Offset) =
+                                    stageGeometry.position(stageGeometry.stage, local)
+                                override fun physicalBounds() = stageGeometry.rootBounds()
+                                override fun chromeBlocks(points: List<Offset>, now: Long): Boolean {
+                                    stageGeometry.refresh(now)
+                                    return stageGeometry.bounds.blocks(
+                                        points, with(density) { StageGesturePolicy.MARGIN_DP.dp.toPx() }, now,
+                                    ).also { blocked ->
+                                        AcceptanceTrace.record("chrome") {
+                                            "evaluated_ms=$now blocked=$blocked ${stageGeometry.bounds.observation()}"
                                         }
                                     }
-                                    override fun releaseBottomChromePull(velocityY: Float) {
-                                        bottomEdgePullActive = false
-                                        bloom.release(style.motion, reduced)
-                                        if (settingsHandedOff && !currentReduced.value) {
-                                            settingsPullHost.release(velocityY)
-                                        }
-                                    }
-                                    override fun cancelBottomChromePull() {
-                                        bottomEdgePullActive = false
-                                        bloom.release(style.motion, reduced)
-                                        if (settingsHandedOff && !currentReduced.value) {
-                                            settingsPullHost.cancel()
-                                        }
-                                        settingsPullActive = false
-                                        sheet = Sheet.NONE
-                                        consoleVisible = false
-                                    }
-                                    override fun view() = view
                                 }
-                            },
-                            ribbon,
-                        )
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onTap = {
-                                    if (overflowComposed) closeOverflow(Sheet.NONE)
-                                    else consoleVisible = !consoleVisible
-                                },
-                                onDoubleTap = { actions.togglePlay() },
-                            )
+
+                                override fun currentGain() = state.gain
+                                override fun setGainAbsolute(g: Float) = actions.setGainAbsolute(g)
+                                // Only the explicit VIEW LOCK refuses gestures. A pinch
+                                // while AUTO-GAIN is armed is a manual takeover — the
+                                // setGainAbsolute path below disarms auto, same as the
+                                // Auto-gain owns the viewport and blocks manual gain gestures.
+                                override fun gainLocked() = state.viewLock
+                                override fun gainAutoArmed() = state.autoGain
+                                // The console owns its upward swipe while visible. Once it
+                                // settles away, only a one-finger pull born in the chrome's
+                                // own bottom band may summon it; gain
+                                // keep every other clearly classified stage drag.
+                                override fun bottomPullArmed() =
+                                    !ControlsVisibilityPolicy.visible(consoleVisible, state.controlsAlwaysVisible)
+                                override fun beginBottomChromePull() {
+                                    edgeTravelPx = 0f
+                                    settingsHandedOff = false
+                                    consoleVisible = true
+                                }
+                                override fun dragBottomChromePull(
+                                    upwardDeltaPx: Float,
+                                ) {
+                                    val delta = upwardDeltaPx.coerceAtLeast(-edgeTravelPx)
+                                    edgeTravelPx = (edgeTravelPx + delta).coerceAtLeast(0f)
+                                    val handoffAt = maxOf(
+                                        consoleHeightPx * 0.72f,
+                                        with(density) { 96.dp.toPx() },
+                                    )
+                                    if (!settingsHandedOff && edgeTravelPx >= handoffAt) {
+                                        settingsHandedOff = true
+                                        if (currentReduced.value) {
+                                            keyRoom = KeyRoom.SETTINGS
+                                        } else {
+                                            settingsPullHost.begin()
+                                            settingsPullHost.dragBy(edgeTravelPx - handoffAt)
+                                        }
+                                    } else if (settingsHandedOff && !currentReduced.value) {
+                                        settingsPullHost.dragBy(delta)
+                                    }
+                                }
+                                override fun releaseBottomChromePull(velocityY: Float) {
+                                    if (settingsHandedOff && !currentReduced.value) {
+                                        settingsPullHost.release(velocityY)
+                                    }
+                                }
+                                override fun cancelBottomChromePull() {
+                                    if (settingsHandedOff && !currentReduced.value) {
+                                        settingsPullHost.cancel()
+                                    }
+                                    settingsPullActive = false
+                                    if (keyRoom == KeyRoom.SETTINGS) keyRoom = KeyRoom.NONE
+                                    consoleVisible = ControlsVisibilityPolicy.afterHide(state.controlsAlwaysVisible)
+                                }
+                            }
                         },
-                )
-            }
+                        ribbon,
+                    )
+                    .pointerInput(state.doubleTapPlayback) {
+                        detectTapGestures(
+                            onTap = {
+                                consoleVisible = ControlsVisibilityPolicy.afterTap(consoleVisible, state.controlsAlwaysVisible)
+                            },
+                            onDoubleTap = if (state.doubleTapPlayback) {
+                                { currentActions.togglePlay() }
+                            } else null,
+                        )
+                    },
+            )
 
             // The gesture readout ribbon rides above the stage.
             GestureRibbon(ribbon, p)
 
             // Layer 1a: read-only status band.
-            // Band visibility (Ben's ask): on = always · auto = rides the
-            // console's timer · off = pure scope. Default on.
-            if (state.bandMode == 0 || (state.bandMode == 1 && consoleVisible)) {
-                StatusBand(
-                    state, p, reduced,
-                    hudVisible = state.hudMode == 0 ||
-                        (state.hudMode == 1 && consoleVisible),
-                )
+            // Band visibility: on is persistent, auto follows the console timer, and off hides it.
+            // The fps line is its own setting: it shows with the band off, and the band with it off
+            // (Ben, 2026-12-08: "Should be able to toggle those independently and have them appear").
+            val bandShown = state.bandMode == 0 || (state.bandMode == 1 && consoleShown)
+            val hudShown = state.hudMode == 0 || (state.hudMode == 1 && consoleShown)
+            // GRID DATA answers its own setting too, not the band's.
+            val gridShown = GridData.shown(state.gridData, state.gridDataAuto, consoleShown)
+            if (bandShown || hudShown || gridShown) {
+                // A room's glass hides each line it touches, until it clears (the band reads
+                // LocalGlassCover line by line).
+                StatusBand(state, p, reduced, bandVisible = bandShown, hudVisible = hudShown, gridVisible = gridShown)
             }
 
             // The service-bench POST rides the warm-up (Annotated rooms only).
@@ -506,9 +579,79 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
                 ) { BenchPost(state, p) }
             }
 
+            // Layer 1a½: a key's room, under the console, so it rises from behind the bar.
+            if (keyRoom == KeyRoom.FACE_LIGHT) {
+                KeyRoomHost(
+                    barLink, p, reduced,
+                    live = state.sourceLabel != "no source",
+                    closeRequest = keyRoomClose,
+                    contentHeight = { wide -> if (wide) FaceLightLayout.WIDE_HEIGHT else FaceLightLayout.UPRIGHT_HEIGHT },
+                    minWidth = { wide -> if (wide) FaceLightLayout.WIDE_MIN_W else FaceLightLayout.UPRIGHT_MIN_W },
+                    onDismiss = { keyRoom = KeyRoom.NONE },
+                ) { frame, wide, width ->
+                    FaceLightRoom(
+                        state, frame, p.liveAccent, wide, width,
+                        onPick = { actions.setMode(it) },
+                        onPickPreset = { actions.setBeam(it) },
+                        onLightDie = { actions.tapLightRandom() },
+                        onCustomChange = { colors, count -> actions.setCustomBeam(colors, count) },
+                        onCycleChange = { secs, perTrack -> actions.setBeamCycle(secs, perTrack) },
+                        onCycleOn = { actions.setCycleOn(it) },
+                        epilepsyAcknowledged = { actions.epilepsyAcknowledged() },
+                        ackEpilepsy = { actions.ackEpilepsy() },
+                    )
+                }
+            }
+            if (keyRoom == KeyRoom.SOURCE) {
+                // What stands under the drawing grows with what the source needs.
+                var detailHeight by remember { mutableFloatStateOf(0f) }
+                // LOCAL FILES chosen in the room is held here, so the room grows in the very frame its file
+                // plates come up (SourceLayout.roomHeight).
+                var filesPicked by remember { mutableStateOf(false) }
+                val filesOpen = state.sourceLabel == "deck" || filesPicked
+                KeyRoomHost(
+                    barLink, p, reduced,
+                    live = state.sourceLabel != "no source",
+                    closeRequest = keyRoomClose,
+                    contentHeight = { wide -> SourceLayout.roomHeight(wide, filesOpen) + detailHeight },
+                    minWidth = { wide -> if (wide) SourceLayout.WIDE_MIN_W else SourceLayout.UPRIGHT_MIN_W },
+                    onDismiss = { keyRoom = KeyRoom.NONE },
+                ) { frame, wide, width ->
+                    SourceRoom(
+                        state, frame, p, p.liveAccent, wide, width, reduced, actions,
+                        filesPicked, filesOpen, onFilesPicked = { filesPicked = it },
+                        onDetailHeight = { detailHeight = it },
+                    )
+                }
+            }
+            if (keyRoom == KeyRoom.SETTINGS) {
+                SettingsRoom(
+                    barLink, state, p, reduced,
+                    closeRequest = keyRoomClose,
+                    actions = sheetActions.withSheetRouting(
+                        // The light lives in the TV key's room.
+                        openLight = {
+                            settingsPullActive = false
+                            consoleVisible = true
+                            keyRoom = KeyRoom.FACE_LIGHT
+                        },
+                    ),
+                    glass = settingsGlass,
+                    focusValue = focusValue,
+                    onFocus = { focusValue = it; actions.setFocus(it) },
+                    entryReveal = if (settingsPullActive) settingsReveal else null,
+                    // While the interface keeps its place and the phone is turned, the glass faces
+                    // the reader whole (Ben: "portrait view again instead of the side view").
+                    turn = if (uiLocked) state.uprightQuadrant else 0,
+                ) {
+                    settingsPullActive = false
+                    if (keyRoom == KeyRoom.SETTINGS) keyRoom = KeyRoom.NONE
+                }
+            }
+
             // Layer 1b: console strip, auto-hiding, with the settle-down exit.
             AnimatedVisibility(
-                visible = consoleVisible && (sheet == Sheet.NONE || settingsPullActive),
+                visible = consoleShown,
                 enter = fadeIn(motionSpec(reduced, Motion.summon)),
                 exit = fadeOut(motionSpec(reduced, Motion.settle)) +
                     slideOutVertically(motionSpec(reduced, Motion.settle)) { it / 12 },
@@ -516,151 +659,64 @@ fun PhosphorScreen(state: ScopeUiState, actions: ScopeActions, reduced: Boolean)
             ) {
                 Console(
                     state, p, reduced,
-                    onMode = { sheet = Sheet.MODE },
-                    onSrc = { sheet = Sheet.SOURCE },
-                    onMore = {
-                        if (overflowComposed && overflowTargetOpen) {
-                            closeOverflow(Sheet.NONE)
-                        } else openOverflow()
-                    },
+                    onMode = { if (keyRoom == KeyRoom.FACE_LIGHT) keyRoomClose++ else keyRoom = KeyRoom.FACE_LIGHT },
+                    onSrc = { if (keyRoom == KeyRoom.SOURCE) keyRoomClose++ else keyRoom = KeyRoom.SOURCE },
+                    onSettings = { if (keyRoom == KeyRoom.SETTINGS) keyRoomClose++ else keyRoom = KeyRoom.SETTINGS },
                     onPlay = { actions.togglePlay() },
                     onNext = { actions.next() },
                     onPrev = { actions.prev() },
+                    onOpenPlayer = { actions.openCapturePlayer() },
                     onSeek = { actions.seekTo(it) },
-                    onSettingsSwipe = {
-                        if (!overflowComposed) sheet = Sheet.SETTINGS
-                    },
+                    onSettingsSwipe = { keyRoom = KeyRoom.SETTINGS },
                     settingsPullHost = settingsPullHost,
-                    moreActive = overflowComposed,
-                    overflowPullHost = overflowPullHost,
                     onHeightChanged = { consoleHeightPx = it },
+                    chromeMoving = transition.isRunning,
+                    onBarHeld = { barHeld = it },
+                    titleScroll = titleScroll,
+                    onTimeSize = { actions.setTrackTimeOpen(!state.trackTimeOpen) },
+                    link = barLink,
+                    tvOpen = keyRoom == KeyRoom.FACE_LIGHT,
+                    towerOpen = keyRoom == KeyRoom.SOURCE,
+                    fadersOpen = keyRoom == KeyRoom.SETTINGS,
+                    level = actions::barLevel,
                 )
             }
 
-            // The ⋯ overflow popout (Obsidian-persistent, anchored above the console).
-            if (overflowComposed && sheet == Sheet.NONE) {
-                Box(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(
-                            bottom = with(density) { consoleHeightPx.toDp() } + Dim.popoutGap
-                        ),
-                ) {
-                    OverflowPopout(
-                        p,
-                        state = state,
-                        reduced = reduced,
-                        reveal = overflowReveal,
-                        onDeck = { closeOverflow(Sheet.DECK) },
-                        onLight = { closeOverflow(Sheet.LIGHT) },
-                        onRoom = { closeOverflow(Sheet.ROOM) },
-                        onSettings = { closeOverflow(Sheet.SETTINGS) },
-                        onFps = {
-                            val order = FpsOptions.map { it.value }
-                            val next = order[(order.indexOf(state.fpsValue) + 1) % order.size]
-                            sheetActions.setFps(next)
-                        },
-                        onHud = {
-                            // TOP lockstep: band + HUD move together from the quick toggle.
-                            val next = (state.bandMode + 1) % 3
-                            state.bandMode = next
-                            sheetActions.setHudMode(next)
-                        },
-                        onGrid = { sheetActions.setGrid(!state.grid) },
-                        onRequestClose = { closeOverflow(Sheet.NONE) },
-                    )
-                }
-            }
-
-            // Layer 2: sheets. Under UI PLACEMENT lock a sideways-held phone presents
-            // the WHOLE sheet rotated to the viewer on a swapped-dimension canvas —
-            // which is exactly the landscape layout (Ben: "portrait view again instead
-            // of the side view"). The upright primitive re-measures with swapped
-            // constraints, so SettingsSheet's two-column profile engages naturally.
-            val sheetQuadrant = if (uiLocked) state.uprightQuadrant else 0
-            val sheetLandscape = chromeLandscape != (sheetQuadrant % 2 != 0)
-            CompositionLocalProvider(
-                LocalChromeLandscape provides sheetLandscape,
-                LocalUiUpright provides 0, // content is already facing the viewer
-            ) {
-                Box(Modifier.uprightRotate(sheetQuadrant)) {
-                    when (sheet) {
-                Sheet.SOURCE -> SourceSheet(
-                    state, p, reduced,
-                    sheetActions.withSheetRouting(
-                        openManual = { manualFrom = Sheet.SOURCE; sheet = Sheet.MANUAL },
-                    ),
-                ) { sheet = Sheet.NONE }
-                Sheet.MODE -> ModeSheet(
-                    state, p, reduced,
-                    onPick = { actions.setMode(it) },
-                    onGeomFx = { actions.setGeomFx(it) },
-                    onGeomAmount = { actions.setGeomAmount(it) },
-                ) {
-                    sheet = Sheet.NONE
-                }
-                Sheet.LIGHT -> LightSheetV2(
-                    state, p, reduced,
-                    onPickPreset = { actions.setBeam(it) },
-                    onCustomChange = { colors, count -> actions.setCustomBeam(colors, count) },
-                    onCycleChange = { secs, perTrack -> actions.setBeamCycle(secs, perTrack) },
-                    epilepsyAcknowledged = { actions.epilepsyAcknowledged() },
-                    ackEpilepsy = { actions.ackEpilepsy() },
-                ) { sheet = Sheet.NONE }
-                Sheet.ROOM -> RoomSheet(state, p, reduced, onPick = { actions.setRoom(it) }) {
-                    sheet = Sheet.NONE
-                }
-                Sheet.DECK -> DeckSheet(
-                    state, p, reduced,
-                    onPlay = { actions.togglePlay() },
-                    onNext = { actions.next() },
-                    onPrev = { actions.prev() },
-                    onSeek = { actions.seekTo(it) },
-                    onJump = { actions.jumpToQueue(it) },
-                    volumeFrac = { actions.volumeFrac() },
-                    onVolume = { actions.setVolume(it) },
-                    onOpenFolder = { actions.openFolder() },
-                ) { sheet = Sheet.NONE }
-                Sheet.SETTINGS -> SettingsSheet(
-                    state, p, reduced,
-                    sheetActions.withSheetRouting(
-                        openRoom = { sheet = Sheet.ROOM },
-                        openLight = { sheet = Sheet.LIGHT },
-                        openManual = { manualFrom = Sheet.SETTINGS; sheet = Sheet.MANUAL },
-                    ),
-                    focusValue = focusValue,
-                    onFocus = { focusValue = it; actions.setFocus(it) },
-                    entryReveal = if (settingsPullActive) settingsReveal else null,
-                ) {
-                    settingsPullActive = false
-                    sheet = Sheet.NONE
-                }
-                Sheet.MANUAL -> ManualSheet(
-                    p, reduced,
-                    bestiaryFound = state.bestiaryFound,
-                    onBestiaryFound = { actions.markBestiaryFound() },
-                    onOpenLink = { actions.openLink(it) },
-                ) { sheet = manualFrom }
-                Sheet.NONE -> {}
-                    }
-                }
-            }
+            // The zoom dial comes in from the chrome's right edge, over the console: while a
+            // finger zooms or rests on the scope, and beside a bar a tap called up. It takes
+            // no touches.
+            ZoomDial(
+                ribbon, p, actions::dialLevel,
+                rides = ZoomDialMath.rides(
+                    consoleShown, state.controlsAlwaysVisible,
+                    keyRoom != KeyRoom.NONE,
+                ),
+            )
             } // inner chrome box (rootHeightPx / chrome-space layout)
           } // chrome container — rotates as a unit in the NEW mode
+          } // physical insets use the applied chrome frame
         } // outer box — holds the never-rotated scope SurfaceView
     }
 }
 
-// Route the settings sheet's room/light/manual links back into the sheet state machine.
+// Lets the settings glass's light link open another key's room.
 private fun SheetActions.withSheetRouting(
-    openRoom: () -> Unit = {},
     openLight: () -> Unit = {},
-    openManual: () -> Unit = {},
 ): SheetActions {
     val base = this
     return object : SheetActions by base {
-        override fun openRoom() = openRoom()
         override fun openLight() = openLight()
-        override fun openManual() = openManual()
     }
+}
+
+/**
+ * Compose 1.11 feeds its velocity tracker each pointer's raw display position
+ * (`VelocityTrackerAddPointsFix`), which ignores a rotated layer. With the flag off it
+ * feeds the position inside the node, which is what a turned room needs. The cost while
+ * turned: a node that moves under the finger reads slower than the finger, the case the
+ * flag was made for.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+private fun readFlicksInContentSpace(turned: Boolean) {
+    VelocityTrackerAddPointsFix = !turned
 }

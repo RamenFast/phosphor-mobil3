@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Android 10 and 11 use this full-backup contract. -->
+    <include domain="sharedpref" path="." />
+
+    <!-- Retired remote endpoints (older installs) and runtime consent stay on the device. -->
+    <exclude domain="sharedpref" path="remote_hosts.xml" />
+    <exclude domain="sharedpref" path="phosphor.runtime.xml" />
+
+    <!-- Retired private containers stay excluded if an older install left them behind. -->
+    <exclude domain="sharedpref" path="entitlement.xml" />
+    <exclude domain="sharedpref" path="phosphor.causal_state.xml" />
+    <exclude domain="sharedpref" path="phosphor.pm3.tailnet.xml" />
+</full-backup-content>

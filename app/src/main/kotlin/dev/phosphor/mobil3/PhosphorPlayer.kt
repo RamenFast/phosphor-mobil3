@@ -5,20 +5,37 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import org.json.JSONObject
 
 // The Media3 bridge: the Rust deck is the engine, this is its Player face.
 // The loaded deck owns the transport (the v4.7.0 law) — this player IS the loaded deck.
 // v2: a REAL playlist. The queue (a folder, gaplessly ordered) maps to Media3 items;
 // next/prev from any surface — console, lock screen, earbuds — walks it.
+@androidx.annotation.OptIn(UnstableApi::class)
 class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
+    override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
 
-    private var playing = false
+
+    private val transportIntent = LocalTransportIntent()
+    private val output = LocalOutputState()
+    private var playing: Boolean
+        get() = transportIntent.playing
+        set(value) { transportIntent.publish(value) }
     private var queue: List<QueueEntry> = emptyList()
     private var index = 0
+    private var nativeSeekPosition: Long? = null
+
+    internal fun transportRevision(): Long = transportIntent.revision
+    internal fun recordTransportIntent(play: Boolean) = transportIntent.record(play)
+    internal fun setPublishedPlaying(play: Boolean) {
+        playing = play
+        PhosphorNative.deckSetPaused(!play || !output.ready)
+        invalidateState()
+    }
 
     data class QueueEntry(
         val path: String, // local path once staged, else "" until resolved
@@ -26,8 +43,10 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
         val durationMs: Long = C.TIME_UNSET,
     )
 
-    /** The service resolves + stages files; the player face asks it to switch tracks. */
+    /** The service resolves + stages files; the player face only enqueues deck work. */
     var onSwitchTrack: ((Int) -> Unit)? = null
+    var onSeek: ((Int, Long) -> Unit)? = null
+    var onStopRequested: (() -> Unit)? = null
 
     override fun getState(): State {
         val commands = Player.Commands.Builder()
@@ -43,6 +62,7 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
                 Player.COMMAND_RELEASE,
             )
             .apply {
+                if (queue.isNotEmpty()) add(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
                 if (index < queue.size - 1) {
                     addAll(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                 }
@@ -57,11 +77,23 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
         val b = State.Builder()
             .setAvailableCommands(commands)
             .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
-            .setPlaybackState(if (queue.isEmpty()) Player.STATE_IDLE else Player.STATE_READY)
+            .setPlaybackState(when {
+                queue.isEmpty() || output.failed -> Player.STATE_IDLE
+                !output.ready -> Player.STATE_ENDED
+                else -> Player.STATE_READY
+            })
+            .setPlayerError(if (output.failed) PlaybackException(
+                "Local audio stopped. Check the audio route or choose a readable file and retry",
+                null, PlaybackException.ERROR_CODE_UNSPECIFIED,
+            ) else null)
         if (queue.isNotEmpty()) {
             b.setPlaylist(queue.mapIndexed { i, e -> itemData(i, e) })
             b.setCurrentMediaItemIndex(index)
             b.setContentPositionMs { PhosphorNative.deckPositionMs() }
+            nativeSeekPosition?.let {
+                b.setPositionDiscontinuity(Player.DISCONTINUITY_REASON_SEEK, it)
+                nativeSeekPosition = null
+            }
         }
         return b.build()
     }
@@ -89,30 +121,44 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
     private fun loadedMetadata(): MediaMetadata? = loadedMeta
 
     /** Called (on the player looper) after the Rust deck opened the CURRENT queue entry. */
-    fun onTrackOpened() {
-        val meta = JSONObject(PhosphorNative.deckMetadata())
-        val path = meta.optString("path", "")
-        loadedDurationMs =
-            if (meta.isNull("duration_ms")) C.TIME_UNSET else meta.getLong("duration_ms")
-        val title =
-            if (meta.isNull("title")) path.substringAfterLast('/').ifEmpty { "phosphor" }
-            else meta.getString("title")
+    fun onTrackOpened(selectedAt: Long? = null) {
+        output.opened()
+        playing = selectedAt?.let { transportIntent.atPublication(it, autoplay = true) } ?: true
+        invalidateState()
+    }
+
+    internal fun onNativeSeekCompleted() {
+        output.opened()
+        nativeSeekPosition = PhosphorNative.deckPositionMs()
+        invalidateState()
+    }
+
+    internal fun onNativeTerminal(result: PlaybackTruth.Terminal) {
+        output.ended(result)
+        nativeSeekPosition = null
+        playing = false
+        PhosphorNative.deckSetPaused(true)
+        invalidateState()
+    }
+
+    internal fun onTrackMetadata(meta: PlaybackTruth.Metadata) {
+        loadedDurationMs = meta.durationMs ?: C.TIME_UNSET
         loadedMeta = MediaMetadata.Builder()
-            .setTitle(title)
-            .setArtist(if (meta.isNull("artist")) null else meta.getString("artist"))
-            .setAlbumTitle(if (meta.isNull("album")) null else meta.getString("album"))
+            .setTitle(meta.title)
+            .setArtist(meta.artist)
+            .setAlbumTitle(meta.album)
             .apply {
-                PhosphorNative.deckCoverArt()?.let {
+                meta.artwork?.let {
                     setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                 }
             }
             .build()
-        playing = true
         invalidateState()
     }
 
     /** Install a fresh queue (folder play). The service stages + opens entry `start`. */
     fun setQueue(entries: List<QueueEntry>, start: Int) {
+        nativeSeekPosition = null
         queue = entries
         index = start.coerceIn(0, (entries.size - 1).coerceAtLeast(0))
         loadedMeta = null
@@ -138,8 +184,10 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        recordTransportIntent(playWhenReady)
         playing = playWhenReady
-        PhosphorNative.deckSetPaused(!playWhenReady)
+        if (playWhenReady && !output.ready) onSeek?.invoke(index, 0L)
+        else PhosphorNative.deckSetPaused(!playWhenReady)
         return Futures.immediateVoidFuture()
     }
 
@@ -154,18 +202,19 @@ class PhosphorPlayer(looper: Looper) : SimpleBasePlayer(looper) {
             loadedDurationMs = C.TIME_UNSET
             onSwitchTrack?.invoke(index)
         } else {
-            PhosphorNative.deckSeekMs(positionMs)
+            onSeek?.invoke(index, positionMs)
         }
         invalidateState()
         return Futures.immediateVoidFuture()
     }
 
     override fun handleStop(): ListenableFuture<*> {
+        nativeSeekPosition = null
         playing = false
         queue = emptyList()
         index = 0
         loadedMeta = null
-        PhosphorNative.deckClose()
+        onStopRequested?.invoke()
         return Futures.immediateVoidFuture()
     }
 }

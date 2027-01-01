@@ -1,6 +1,10 @@
 package dev.phosphor.mobil3.ui
 
+import dev.phosphor.mobil3.AcceptanceTrace
+import dev.phosphor.mobil3.ZoomRange
+
 import android.view.View
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,12 +18,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -39,22 +47,19 @@ interface PullGestureHost {
 
 // The console's one vertical gesture: a deliberate upward pull opens SETTINGS.
 // In ordinary motion it becomes finger-tracked as soon as vertical intent wins; in
-// reduced motion it retains the prior threshold door and lets SheetHost fade in.
+// reduced motion it keeps the threshold door and the glass fades in.
 // It observes without consuming until vertical travel clearly wins, so child taps
-// and the seek rule's horizontal scrub keep their existing ownership. While the
-// console is the lowest visible element, that same pull still drives beam bloom.
+// and the seek rule's horizontal scrub keep their existing ownership.
 @Composable
 fun Modifier.playBarSwipeUp(
     onReducedSwipeUp: () -> Unit,
     pullHost: PullGestureHost,
 ): Modifier {
-  val bloom = LocalBloomPull.current
   val style = LocalRoomStyle.current
   val reduced = LocalReducedMotion.current
   val currentReducedSwipeUp by rememberUpdatedState(onReducedSwipeUp)
-  return pointerInput(pullHost, bloom, style.motion, reduced) {
+  return pointerInput(pullHost, style.motion, reduced) {
     val threshold = maxOf(48.dp.toPx(), viewConfiguration.touchSlop * 3f)
-    val resistance = 156.dp.toPx()
     awaitEachGesture {
         val first = awaitFirstDown(requireUnconsumed = false)
         val origin = first.position
@@ -63,7 +68,6 @@ fun Modifier.playBarSwipeUp(
         }
         var fired = false
         var pullActive = false
-        var bloomActive = false
         var multiTouch = false
         var finishedNormally = false
         try {
@@ -89,24 +93,6 @@ fun Modifier.playBarSwipeUp(
                 if (!fired) {
                     val change = pressed.first()
                     val travel = change.position - origin
-                    if (!bloomActive && bloom != null &&
-                        travel.y < -viewConfiguration.touchSlop &&
-                        abs(travel.y) > abs(travel.x) * 1.35f
-                    ) {
-                        bloomActive = true
-                        bloom.begin(resistance)
-                        bloom.dragBy(
-                            (-travel.y - viewConfiguration.touchSlop).coerceAtLeast(0f),
-                            resistance,
-                            style.motion,
-                        )
-                    } else if (bloomActive && change.positionChanged()) {
-                        bloom?.dragBy(
-                            -(change.position.y - change.previousPosition.y),
-                            resistance,
-                            style.motion,
-                        )
-                    }
                     if (reduced) {
                         if (travel.y < -threshold && abs(travel.y) > abs(travel.x) * 1.35f) {
                             fired = true
@@ -132,9 +118,6 @@ fun Modifier.playBarSwipeUp(
                 }
             }
         } finally {
-            if (bloomActive && bloom != null) {
-                bloom.release(style.motion, reduced)
-            }
             if (pullActive) {
                 if (finishedNormally) pullHost.release(velocity.calculateVelocity().y)
                 else pullHost.cancel()
@@ -144,117 +127,104 @@ fun Modifier.playBarSwipeUp(
   }
 }
 
-/**
- * S9 owns tap and upward pull in one detector, consuming only once the pull wins.
- * Initial-pass consumption prevents the enclosing play-bar door from opening SETTINGS.
- */
+// Watches fingers on the bar and takes nothing from them: it reports the first one down
+// and the last one up, so the bar's hide count can wait for a hand that is still on it.
 @Composable
-fun Modifier.overflowHandleGesture(
-    pullHost: PullGestureHost,
-    onTap: () -> Unit,
-    onPressed: (Boolean) -> Unit,
-): Modifier {
-  val currentTap by rememberUpdatedState(onTap)
-  val currentPressed by rememberUpdatedState(onPressed)
-  return pointerInput(pullHost) {
-    val slop = viewConfiguration.touchSlop
-    awaitEachGesture {
-        val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        currentPressed(true)
-        val origin = first.position
-        val velocity = VelocityTracker().apply {
-            addPosition(first.uptimeMillis, first.position)
-        }
-        var pulling = false
-        var disqualifiedTap = false
-        var finishedNormally = false
-        try {
-            while (true) {
-                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                val change = event.changes.firstOrNull() ?: break
-                velocity.addPosition(change.uptimeMillis, change.position)
-                if (!change.pressed) {
-                    finishedNormally = true
-                    break
-                }
-                val travel = change.position - origin
-                if (!pulling && travel.getDistance() > slop) disqualifiedTap = true
-                if (!pulling && travel.y < -slop && abs(travel.y) > abs(travel.x) * 1.25f) {
-                    pulling = true
-                    pullHost.begin()
-                    pullHost.dragBy((-travel.y - slop).coerceAtLeast(0f))
-                    change.consume()
-                } else if (pulling && change.positionChanged()) {
-                    pullHost.dragBy(-(change.position.y - change.previousPosition.y))
-                    change.consume()
-                }
-            }
-        } finally {
-            currentPressed(false)
-            when {
-                pulling && finishedNormally -> pullHost.release(velocity.calculateVelocity().y)
-                pulling -> pullHost.cancel()
-                finishedNormally && !disqualifiedTap -> currentTap()
+fun Modifier.barTouchWatch(onHeld: (Boolean) -> Unit): Modifier {
+    val currentHeld by rememberUpdatedState(onHeld)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            currentHeld(true)
+            try {
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                } while (event.changes.any { it.pressed })
+            } finally {
+                currentHeld(false)
             }
         }
     }
-  }
 }
 
 // The seek rule is a console child, never a stage shortcut. It waits for a
 // horizontal-dominant classification before publishing any scrub value; crossing
 // vertical slop first rejects the whole sequence, so a settings-door pull cannot
-// skip toward the end as it passes over the timeline.
+// skip toward the end as it passes over the timeline. A tap is first offered to
+// [onTap], with where it landed in the lane: a caller that takes it (the title over
+// the console's wire is a key) answers true, and nothing is sought.
 @Composable
 fun Modifier.consoleSeekGesture(
     durationMs: Long,
     onScrub: (Float) -> Unit,
     onCommit: (Float) -> Unit,
     onCancel: () -> Unit,
+    onStart: (Float) -> Unit = {},
+    onTap: (Offset) -> Boolean = { false },
 ): Modifier {
     val currentScrub by rememberUpdatedState(onScrub)
     val currentCommit by rememberUpdatedState(onCommit)
     val currentCancel by rememberUpdatedState(onCancel)
+    val currentStart by rememberUpdatedState(onStart)
+    val currentTap by rememberUpdatedState(onTap)
     return pointerInput(durationMs) {
         if (durationMs <= 0L) return@pointerInput
         val slop = viewConfiguration.touchSlop
         awaitEachGesture {
             val first = awaitFirstDown(requireUnconsumed = false)
             val origin = first.position
-            var ownership = 0 // 0 undecided · 1 horizontal seek · 2 rejected
-            var fraction = (origin.x / size.width).coerceIn(0f, 1f)
+            val geometry = SliderGeometry(size.width.toFloat(), density)
+            var ownership = if (first.isConsumed) 2 else 0 // 0 undecided · 1 horizontal seek · 2 rejected
+            var fraction = geometry.fractionAt(origin.x)
+            var started = false
             var finishedNormally = false
             try {
                 while (true) {
                     val event = awaitPointerEvent()
                     val pressed = event.changes.filter { it.pressed }
+                    val change = event.changes.firstOrNull { it.id == first.id }
+                    if (change == null || change.isConsumed || pressed.size > 1) {
+                        ownership = 2
+                    }
+                    if (ownership == 0 && change != null) {
+                        val travel = change.position - origin
+                        if (abs(travel.x) > slop || abs(travel.y) > slop) {
+                            ownership = if (
+                                abs(travel.x) > slop &&
+                                abs(travel.x) > abs(travel.y) * 1.35f
+                            ) 1 else 2
+                        }
+                    }
                     if (pressed.isEmpty()) {
-                        finishedNormally = true
+                        if (ownership == 0 && change != null && currentTap(origin)) {
+                            change.consume()
+                            break
+                        }
+                        if (ownership != 2 && change != null) {
+                            if (!started) currentStart(geometry.fractionAt(origin.x))
+                            fraction = geometry.fractionAt(change.position.x)
+                            change.consume()
+                            finishedNormally = true
+                        }
                         break
                     }
-                    if (pressed.size != 1) {
+                    if (pressed.size != 1 || change == null || !change.pressed) {
                         ownership = 2
                         continue
                     }
-                    val change = pressed.first()
-                    val travel = change.position - origin
-                    if (ownership == 0 &&
-                        (abs(travel.x) > slop || abs(travel.y) > slop)
-                    ) {
-                        ownership = if (
-                            abs(travel.x) > slop &&
-                            abs(travel.x) > abs(travel.y) * 1.35f
-                        ) 1 else 2
-                    }
                     if (ownership == 1) {
-                        fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                        if (!started) {
+                            currentStart(geometry.fractionAt(origin.x))
+                            started = true
+                        }
+                        fraction = geometry.fractionAt(change.position.x)
                         currentScrub(fraction)
                         change.consume()
                     }
                 }
             } finally {
-                if (ownership == 1 && finishedNormally) currentCommit(fraction)
-                else if (ownership == 1) currentCancel()
+                if (finishedNormally) currentCommit(fraction)
+                else if (started) currentCancel()
             }
         }
     }
@@ -263,35 +233,81 @@ fun Modifier.consoleSeekGesture(
 // The gesture arbiter (UX-SPEC §1.2/§1.3, core map): each pointer sequence is classified
 // ONCE and owned by exactly one verb. This layer owns drags and pinches on the stage;
 // taps fall through to the tap layer beneath it (which never sees moved sequences).
-//   1-finger drag  → GAIN (2D modes) / ORBIT (3D modes)
-//   2-finger pinch → GAIN, coarse (2D) / DOLLY (3D)
-// The mono readout ribbon etches beside the thumb; a light tick marks crossing ×1.00.
+//   1-finger drag  → GAIN
+//   2-finger pinch → GAIN
+// Two fingers do nothing else. They once stepped the mode sideways and set glow up and down;
+// Ben, 2026-12-01: "I don't want any swipe shortcut other than the one outlined in settings."
+// Mode and glow change in SETTINGS only.
+// Zoom reads on the dial at the chrome's right edge (ZoomDial.kt); the lock notes keep the
+// mono ribbon beside the thumb. A light tick marks crossing ×1.00, a firmer one
+// marks either end of the range.
 
 class RibbonState {
     var visible by mutableStateOf(false)
     var text by mutableStateOf("")
     var at by mutableStateOf(Offset.Zero)
-    var lastTouchMs by mutableStateOf(0L)
+    var lastTouchMs by mutableLongStateOf(0L)
+
+    // The zoom dial's feed: the gain as a number, and whether a zoom finger is still down.
+    var zoom by mutableFloatStateOf(1f)
+    var zoomVisible by mutableStateOf(false)
+    var zoomHeld by mutableStateOf(false)
+    var zoomTouchMs by mutableLongStateOf(0L)
+
+    fun showZoom(gain: Float) {
+        zoom = gain
+        zoomVisible = true
+        zoomHeld = true
+        visible = false
+    }
+
+    /** A finger rests on open scope: the dial comes up with the zoom as it stands, and stays. */
+    fun holdZoom(gain: Float) {
+        zoom = gain
+        zoomVisible = true
+        zoomHeld = true
+    }
+
+    /** How long the bar takes to answer a tap: the double-tap wait when that is armed. */
+    var tapAnswerMs = 0L
+    /** The pause the dial takes once the fingers are up. */
+    var zoomPauseMs = ZoomDialMath.HIDE_AFTER_MS
+        private set
+
+    /**
+     * A tap is over. The dial waits only as long as the bar takes to answer, then stays
+     * beside a bar the tap called up or leaves with the bar it sent away.
+     */
+    fun dropZoom() {
+        zoomHeld = false
+        if (!zoomVisible) return
+        zoomPauseMs = tapAnswerMs
+        zoomTouchMs = System.currentTimeMillis()
+    }
+
+    /** The fingers are up: the dial may leave after its pause. */
+    fun releaseZoom() {
+        if (!zoomHeld) return
+        zoomHeld = false
+        zoomPauseMs = ZoomDialMath.HIDE_AFTER_MS
+        zoomTouchMs = System.currentTimeMillis()
+    }
 }
 
 interface StageGestureHost {
+    fun physicalPosition(local: Offset): Offset?
+    fun physicalBounds(): Rect?
+    fun chromeBlocks(points: List<Offset>, now: Long): Boolean
     fun currentGain(): Float
     fun setGainAbsolute(g: Float)
     /** AUTO-GAIN or VIEW LOCK armed: gain gestures inform, never move. */
     fun gainLocked(): Boolean
     fun gainAutoArmed(): Boolean
-    fun orbitBy(dyaw: Float, dpitch: Float)
-    fun dollyBy(delta: Float)
-    fun is3d(): Boolean
-    fun modeStep(delta: Int)
-    fun currentGlow(): Float
-    fun setGlowAbsolute(g: Float)
     fun bottomPullArmed(): Boolean
-    fun beginBottomChromePull(resistancePx: Float)
-    fun dragBottomChromePull(upwardDeltaPx: Float, resistancePx: Float)
+    fun beginBottomChromePull()
+    fun dragBottomChromePull(upwardDeltaPx: Float)
     fun releaseBottomChromePull(velocityY: Float)
     fun cancelBottomChromePull()
-    fun view(): View
 }
 
 fun Modifier.stageGestures(host: StageGestureHost, ribbon: RibbonState): Modifier =
@@ -299,186 +315,201 @@ fun Modifier.stageGestures(host: StageGestureHost, ribbon: RibbonState): Modifie
         val slop = viewConfiguration.touchSlop
         awaitEachGesture {
             val first = awaitFirstDown(requireUnconsumed = false)
-            // Top dead-band (Ben's bug: summoning the system bars from the top edge
-            // was dragging gain): a gesture born in the top band belongs to Android's
-            // transient-bars swipe — the stage ignores the whole sequence.
-            if (first.position.y <= Dim.topGestureBand.toPx()) {
+            // Reserve the top band for Android's transient system-bar gesture.
+            val physicalOrigin = host.physicalPosition(first.position)
+            val physicalRoot = host.physicalBounds()
+            if (physicalOrigin != null && physicalRoot != null &&
+                physicalOrigin.y <= physicalRoot.top + Dim.topGestureBand.toPx()
+            ) {
                 while (true) {
                     val e = awaitPointerEvent()
                     if (e.changes.none { it.pressed }) break
                 }
                 return@awaitEachGesture
             }
-            // 0 undecided · 1 drag · 2 pinch · 4 mode-step (fired) · 5 glow swipe
-            // 6 bottom chrome door. It can only win from the physical bottom edge.
+            // 0 undecided · 1 drag · 2 pinch · 6 bottom chrome door · 7 retired.
+            // The band and the door live in chrome space: the chrome's own bottom edge,
+            // wherever the phone's bottom is. A sideways phone's long edge is plain scope.
             var mode = 0
             var gain = host.currentGain()
-            var glow = host.currentGlow()
-            var lastDist = -1f
+            val pinchScale = StagePinchScale()
             var origin = first.position
-            var twoOrigin = Offset.Zero
-            var twoStartDist = 0f
-            val bottomCandidate = host.bottomPullArmed() &&
-                first.position.y >= size.height - Dim.bottomGestureBand.toPx()
-            val bloomResistance = 156.dp.toPx()
+            val bandPx = Dim.bottomGestureBand.toPx()
+            fun bornInBand(at: Offset) =
+                StageGesturePolicy.bornInChromeBand(at, size.height.toFloat(), bandPx)
+            // The chrome's own bottom band belongs to the settings swipe in every rotation:
+            // a touch born there never zooms, and while the console is away it is the door.
+            val firstInBand = bornInBand(first.position)
+            val bottomCandidate = host.bottomPullArmed() && firstInBand
+            val policy = StageGesturePolicy.Sequence()
+            if (firstInBand) policy.rejectEdge()
+            val firstPoints = listOfNotNull(physicalOrigin)
+            val firstFrame = policy.frame(
+                physicalOrigin != null && physicalRoot != null,
+                host.chromeBlocks(firstPoints, SystemClock.uptimeMillis()),
+            )
+            // A thumb resting on open scope raises the dial and keeps it up for as long as it
+            // stays, still or moving (Ben, 2026-12-05: "even if it's in the same spot"). A tap
+            // is over before the rest is owed, so its dial comes and goes with the bar it
+            // calls (Ben, 2026-12-05: "the gain controls pop up before the player bar").
+            val openScope = StageGesturePolicy.raisesDial(firstFrame)
+            var dialOwed = openScope
             var bottomChromeActive = false
             var finishedNormally = false
+            // A drag or a pinch under way belongs to the scope until the fingers lift: the bar coming,
+            // going or lying in its path no longer stops it. Only where a new finger lands is judged.
+            var underWay = false
             val velocity = VelocityTracker().apply {
                 addPosition(first.uptimeMillis, first.position)
             }
             try {
               while (true) {
-                val event = awaitPointerEvent()
+                val event = if (dialOwed) {
+                    val wait = StageGesturePolicy.dialWaitMs(first.uptimeMillis, SystemClock.uptimeMillis())
+                    val early = if (wait > 0L) withTimeoutOrNull(wait) { awaitPointerEvent() } else null
+                    if (early == null) {
+                        // The thumb outstayed a tap: the dial is owed now.
+                        dialOwed = false
+                        if (!ribbon.zoomHeld) ribbon.holdZoom(host.currentGain())
+                        continue
+                    }
+                    early
+                } else awaitPointerEvent()
                 val pressed = event.changes.filter { it.pressed }
-                event.changes.firstOrNull()?.let {
-                    velocity.addPosition(it.uptimeMillis, it.position)
+                event.changes.firstOrNull()?.let { velocity.addPosition(it.uptimeMillis, it.position) }
+                // Judged at birth only: a later finger born in the band ends the zoom it
+                // joins, but a zoom born above the band keeps it wherever it travels.
+                if (event.changes.any { it.changedToDown() && bornInBand(it.position) }) {
+                    policy.rejectEdge()
                 }
                 if (pressed.isEmpty()) {
                     finishedNormally = true
                     break
                 }
-                if (pressed.size >= 2) {
+                if (pressed.size >= 2 && (bottomCandidate || mode == 6)) {
                     if (bottomChromeActive) {
                         bottomChromeActive = false
                         host.cancelBottomChromePull()
                     }
-                    if (mode == 0 || mode == 1) {
-                        mode = 2; lastDist = -1f
-                        twoOrigin = Offset(
-                            (pressed[0].position.x + pressed[1].position.x) / 2f,
-                            (pressed[0].position.y + pressed[1].position.y) / 2f,
-                        )
-                        twoStartDist = (pressed[0].position - pressed[1].position).getDistance()
-                        glow = host.currentGlow()
+                    mode = 7
+                }
+                if (pressed.size == 1 && mode == 2) mode = 7
+                if (mode == 7) {
+                    pressed.filter { it.positionChanged() }.forEach { it.consume() }
+                    continue
+                }
+
+                val physicalPoints = pressed.mapNotNull { host.physicalPosition(it.position) }
+                val root = host.physicalBounds().takeIf { physicalPoints.size == pressed.size }
+                val evaluatedAt = SystemClock.uptimeMillis()
+                val scopeFrame = policy.frame(
+                    root != null,
+                    host.chromeBlocks(
+                        if (!underWay) physicalPoints
+                        else pressed.filter { it.changedToDown() }.mapNotNull { host.physicalPosition(it.position) },
+                        evaluatedAt,
+                    ),
+                )
+                AcceptanceTrace.record("gesture") {
+                    "evaluated_ms=$evaluatedAt input_ms=${pressed.first().uptimeMillis} pointers=${pressed.size} " +
+                        "decision=$scopeFrame gain=${host.currentGain()} locked=${host.gainLocked()} mode=$mode"
+                }
+
+                // This existing door is an exception to scope rejection, not a second owner.
+                if (pressed.size == 1 && bottomCandidate) {
+                    val ch = pressed[0]
+                    val travel = ch.position - first.position
+                    if (mode == 0 && StageGesturePolicy.upwardPull(travel, slop)) {
+                        mode = 6
+                        bottomChromeActive = true
+                        host.beginBottomChromePull()
+                        host.dragBottomChromePull((-travel.y - slop).coerceAtLeast(0f))
+                        ch.consume()
+                    } else if (mode == 6 && ch.positionChanged()) {
+                        host.dragBottomChromePull(-(ch.position.y - ch.previousPosition.y))
+                        ch.consume()
+                    } else if (mode == 0 && (
+                            (abs(travel.x) > slop * 2f && abs(travel.x) > abs(travel.y) * 1.6f) ||
+                                (travel.y > slop * 2f && abs(travel.y) > abs(travel.x) * 1.6f)
+                            )) {
+                        mode = 7
                     }
+                    if (travel.getDistance() > slop) ch.consume()
+                    continue
+                }
+
+                if (pressed.size >= 2 && (mode == 0 || mode == 1)) {
+                    // A pinch starts from the view as it stands now: auto-gain may have moved
+                    // it under a finger that was resting.
+                    if (mode == 0) gain = host.currentGain()
+                    mode = 2
+                    pinchScale.reset()
+                }
+                if (scopeFrame != StageGesturePolicy.ScopeFrame.Apply) {
+                    // Blocked travel never becomes a deferred pinch or drag.
+                    gain = host.currentGain()
+                    origin = pressed[0].position
+                    if (pressed.size >= 2) {
+                        pinchScale.reset((pressed[0].position - pressed[1].position).getDistance())
+                    } else pinchScale.reset()
+                    if (pressed.size >= 2 || (pressed[0].position - first.position).getDistance() > slop) {
+                        pressed.forEach { it.consume() }
+                    }
+                    continue
+                }
+                // The scope came clear under a finger already down: the dial is owed now.
+                if (!dialOwed && !ribbon.zoomHeld) ribbon.holdZoom(host.currentGain())
+                if (pressed.size >= 2) {
+                    underWay = true
                     val a = pressed[0].position
                     val b = pressed[1].position
                     val dist = (a - b).getDistance()
-                    val centroid = Offset((a.x + b.x) / 2f, (a.y + b.y) / 2f)
-                    val travel = centroid - twoOrigin
-                    val spread = abs(dist - twoStartDist)
-                    // Classify ONCE (single-owner law): translation clearly beats spread →
-                    // a two-finger SWIPE (horizontal = mode step, vertical = glow); else pinch.
-                    if (mode == 2 && spread < slop * 1.5f) {
-                        if (abs(travel.x) > slop * 3f && abs(travel.x) > abs(travel.y) * 1.6f) {
-                            mode = 4 // mode-step swipe: one detent per gesture
-                            host.modeStep(if (travel.x < 0f) 1 else -1)
-                            Haptics.medium(host.view())
-                            pressed.forEach { it.consume() }
-                            continue
-                        } else if (abs(travel.y) > slop * 3f && abs(travel.y) > abs(travel.x) * 1.6f) {
-                            mode = 5 // glow swipe: continuous
-                        }
-                    }
-                    if (mode == 4) {
-                        pressed.forEach { it.consume() }
-                        continue
-                    }
-                    if (mode == 5) {
-                        val d = pressed[0].position - pressed[0].previousPosition
-                        glow = (glow - d.y * 0.0011f).coerceIn(0f, 0.98f)
-                        host.setGlowAbsolute(glow)
-                        ribbon.text = "glow %.0f %%".format(glow * 100)
-                        ribbon.at = centroid
-                        ribbon.visible = true
-                        ribbon.lastTouchMs = System.currentTimeMillis()
-                        pressed.forEach { it.consume() }
-                        continue
-                    }
-                    if (lastDist > 0f) {
-                        val zoom = dist / lastDist
-                        if (abs(zoom - 1f) > 0.001f) {
-                            if (host.is3d()) {
-                                host.dollyBy((1f - zoom) * 2.2f)
-                            } else if (host.gainLocked()) {
-                                // Ben's ask: auto-gain locks the viewport — the gesture
-                                // answers at the finger instead of fighting the glide.
+                    // Two fingers only pinch: travel together, with no spread, moves nothing.
+                    pinchScale.sample(dist)?.let { zoom ->
+                            if (host.gainLocked()) {
+                                // Auto-gain owns the viewport, so explain the lock instead of changing gain.
                                 ribbon.text = if (host.gainAutoArmed()) "auto · view locked" else "view locked"
+                                ribbon.at = Offset((a.x + b.x) / 2f, (a.y + b.y) / 2f)
+                                ribbon.visible = true
+                                ribbon.lastTouchMs = System.currentTimeMillis()
                             } else {
-                                val old = gain
-                                gain = (gain * zoom).coerceIn(0.1f, 7f)
+                                gain = ZoomRange.clamp(gain * zoom)
                                 host.setGainAbsolute(gain)
-                                if ((old - 1f) * (gain - 1f) <= 0f && old != gain) {
-                                    Haptics.light(host.view())
-                                }
-                                ribbon.text = "× %.2f".format(gain)
+                                ribbon.showZoom(gain)
                             }
-                            ribbon.at = Offset((a.x + b.x) / 2f, (a.y + b.y) / 2f)
-                            ribbon.visible = true
-                            ribbon.lastTouchMs = System.currentTimeMillis()
-                        }
                     }
-                    lastDist = dist
                     pressed.forEach { it.consume() }
                 } else if (pressed.size == 1) {
                     val ch = pressed[0]
-                    if (mode in 2..5) {
-                        // Pinch shed a finger — retire the sequence rather than re-owning it.
-                        if (ch.positionChanged()) ch.consume()
-                        continue
-                    }
                     val delta = ch.position - origin
                     if (mode == 0 && (abs(delta.x) > slop || abs(delta.y) > slop)) {
-                        if (bottomCandidate && delta.y < -slop &&
-                            abs(delta.y) > abs(delta.x) * 1.35f
-                        ) {
-                            mode = 6
-                            bottomChromeActive = true
-                            host.beginBottomChromePull(bloomResistance)
-                            host.dragBottomChromePull(
-                                (-delta.y - slop).coerceAtLeast(0f), bloomResistance,
-                            )
-                            ch.consume()
-                        } else if (bottomCandidate && !(
-                                abs(delta.x) > slop * 2f &&
-                                    abs(delta.x) > abs(delta.y) * 1.6f
-                                ) && !(
-                                delta.y > slop * 2f &&
-                                    abs(delta.y) > abs(delta.x) * 1.6f
-                                )
-                        ) {
-                            // A bottom-born gesture stays undecided until upward intent
-                            // or an unmistakable stage drag wins. A diagonal
-                            // system-bars swipe can never leak a few gain/orbit frames.
-                            continue
-                        } else {
-                            mode = 1
-                        }
+                        mode = 1
+                        underWay = true
                         origin = ch.position
-                        continue
-                    }
-                    if (mode == 6 && ch.positionChanged()) {
-                        val d = ch.position - ch.previousPosition
-                        host.dragBottomChromePull(-d.y, bloomResistance)
-                        ch.consume()
+                        // The same for a drag: it takes over from the zoom the dial is showing.
+                        gain = host.currentGain()
                         continue
                     }
                     if (mode == 1 && ch.positionChanged()) {
                         val d = ch.position - ch.previousPosition
-                        if (host.is3d()) {
-                            host.orbitBy(d.x * 0.006f, d.y * 0.006f)
-                        } else if (host.gainLocked()) {
+                        if (host.gainLocked()) {
                             ribbon.text = if (host.gainAutoArmed()) "auto · view locked" else "view locked"
                             ribbon.at = ch.position
                             ribbon.visible = true
                             ribbon.lastTouchMs = System.currentTimeMillis()
                         } else {
-                            val old = gain
-                            gain = (gain * exp(-d.y * 0.0042f)).coerceIn(0.1f, 7f)
+                            gain = ZoomRange.clamp(gain * exp(-d.y * 0.0042f))
                             host.setGainAbsolute(gain)
-                            if ((old - 1f) * (gain - 1f) <= 0f && old != gain) {
-                                Haptics.light(host.view())
-                            }
-                            ribbon.text = "× %.2f".format(gain)
-                            ribbon.at = ch.position
-                            ribbon.visible = true
-                            ribbon.lastTouchMs = System.currentTimeMillis()
+                            ribbon.showZoom(gain)
                         }
                         ch.consume()
                     }
                 }
               }
             } finally {
+                // A still touch on open scope was a tap: the bar it called decides the dial.
+                if (StageGesturePolicy.wasTap(openScope, finishedNormally, mode)) ribbon.dropZoom()
+                else ribbon.releaseZoom()
                 if (bottomChromeActive) {
                     if (finishedNormally) {
                         host.releaseBottomChromePull(velocity.calculateVelocity().y)
@@ -489,65 +520,6 @@ fun Modifier.stageGestures(host: StageGestureHost, ribbon: RibbonState): Modifie
             }
         }
     }
-
-/**
- * Observes a real scroll host and only takes ownership after that host reaches its bottom.
- * Callers disable Compose's stock overscroll effect on the corresponding scroll modifier;
- * the only end feedback is the beam-energy bloom and this resisted displacement.
- */
-@Composable
-fun Modifier.bottomBloomOverscroll(isAtBottom: () -> Boolean): Modifier {
-    val bloom = LocalBloomPull.current ?: return this
-    val style = LocalRoomStyle.current
-    val reduced = LocalReducedMotion.current
-    return pointerInput(bloom, style.motion, reduced) {
-        val slop = viewConfiguration.touchSlop
-        val resistance = 150.dp.toPx()
-        awaitEachGesture {
-            val first = awaitFirstDown(requireUnconsumed = false)
-            var bottomOrigin: Offset? = if (isAtBottom()) first.position else null
-            var active = false
-            try {
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val pressed = event.changes.filter { it.pressed }
-                    if (pressed.isEmpty()) break
-                    if (pressed.size != 1) {
-                        if (active) break
-                        continue
-                    }
-                    val ch = pressed.first()
-                    if (!active) {
-                        if (!isAtBottom()) {
-                            bottomOrigin = null
-                            continue
-                        }
-                        val edge = bottomOrigin ?: ch.position.also { bottomOrigin = it }
-                        val overscroll = ch.position - edge
-                        if (overscroll.y < -slop &&
-                            abs(overscroll.y) > abs(overscroll.x) * 1.25f
-                        ) {
-                            active = true
-                            bloom.begin(resistance)
-                            bloom.dragBy(
-                                (-overscroll.y - slop).coerceAtLeast(0f),
-                                resistance,
-                                style.motion,
-                            )
-                            ch.consume()
-                        }
-                    } else if (active && ch.positionChanged()) {
-                        val delta = ch.position - ch.previousPosition
-                        bloom.dragBy(-delta.y, resistance, style.motion)
-                        ch.consume()
-                    }
-                }
-            } finally {
-                if (active) bloom.release(style.motion, reduced)
-            }
-        }
-    }
-}
 
 // The readout ribbon — a quiet mono etching beside the thumb; fades 600 ms after release.
 @Composable
